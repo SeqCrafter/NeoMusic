@@ -1,0 +1,19 @@
+name: LX Swift compile
+on:
+  push:
+    branches: [ci/lx-compile]
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Parse app and tests
+        run: find NeoMusic NeoMusicTests -name '*.swift' -print0 | xargs -0 xcrun swiftc -frontend -parse
+      - name: Compile LX catalog and JavaScriptCore bridge
+        working-directory: NeoMusic/Core/LxMusic
+        run: xcrun swiftc -swift-version 6 -emit-library LxMusicModels.swift LxCatalogClient.swift LxScriptRuntime.swift -o "$RUNNER_TEMP/libLX.dylib"
