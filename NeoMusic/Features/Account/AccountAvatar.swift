@@ -2,152 +2,39 @@ import FrontAMNavigation
 import SwiftUI
 
 struct AccountAvatar: View {
-    let account: NeteaseAccount
     let size: CGFloat
-    @Environment(\.displayScale) private var displayScale
-    @State private var decodedImage: UIImage?
-    @State private var decodedTaskKey: AvatarTaskKey?
-
-    private struct AvatarTaskKey: Equatable {
-        let token: UUID?
-        let pixels: Int
-    }
-
-    private var pixels: Int { max(1, Int(ceil(size * displayScale))) }
-
-    private var taskKey: AvatarTaskKey {
-        AvatarTaskKey(token: account.avatarData == nil ? nil : account.avatarToken, pixels: pixels)
-    }
-
-    private var displayedImage: UIImage? {
-        guard let data = account.avatarData else { return nil }
-        let token = account.avatarToken
-        if let cached = AccountAvatarImages.cachedImage(token: token, pixels: pixels) { return cached }
-        if account.startupAvatarData != nil, pixels <= NeteaseAvatarSnapshot.maximumPixelSize {
-            return AccountAvatarImages.startupImage(data, token: token, pixels: pixels)
-        }
-        return decodedTaskKey == taskKey ? decodedImage : nil
-    }
+    var enabledCount: Int = 0
 
     var body: some View {
-        Group {
-            if let image = displayedImage {
-                Image(uiImage: image).resizable().scaledToFill()
-            } else {
-                Circle()
-                    .fill(LinearGradient(colors: [Color(red: 0.67, green: 0.77, blue: 0.90),
-                                                 Color(red: 0.47, green: 0.51, blue: 0.73)],
-                                         startPoint: .top, endPoint: .bottom))
-                    .overlay {
-                        Text("NM")
-                            .font(.system(size: size * 0.447, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
+        Circle()
+            .fill(LinearGradient(colors: [Color(red: 0.89, green: 0.23, blue: 0.35),
+                                         Color(red: 0.69, green: 0.12, blue: 0.45)],
+                                 startPoint: .top, endPoint: .bottom))
+            .frame(width: size, height: size)
+            .overlay {
+                Image(systemName: "music.note")
+                    .font(.system(size: size * 0.42, weight: .semibold))
+                    .foregroundStyle(.white)
             }
-        }
-        .frame(width: size, height: size)
-        .clipShape(.circle)
-        .accessibilityHidden(true)
-        .task(id: taskKey) {
-            let key = taskKey
-            guard let token = key.token, let data = account.avatarData else {
-                decodedImage = nil
-                decodedTaskKey = key
-                return
-            }
-            if let cached = AccountAvatarImages.cachedImage(token: token, pixels: key.pixels) {
-                decodedImage = cached
-                decodedTaskKey = key
-                return
-            }
-            let image = await AccountAvatarImages.loadImage(data, token: token, pixels: key.pixels)
-            guard !Task.isCancelled else { return }
-            decodedImage = image
-            decodedTaskKey = key
-        }
-    }
-}
-
-@MainActor private enum AccountAvatarImages {
-    private static let cache: NSCache<Key, UIImage> = {
-        let cache = NSCache<Key, UIImage>()
-        cache.totalCostLimit = 2 * 1_024 * 1_024
-        return cache
-    }()
-    private static var inFlight: [TaskKey: Task<UIImage?, Never>] = [:]
-
-    private struct TaskKey: Hashable {
-        let token: UUID
-        let pixels: Int
-    }
-
-    static func cachedImage(token: UUID, pixels: Int) -> UIImage? {
-        cache.object(forKey: Key(token: token, pixels: pixels))
-    }
-
-    static func startupImage(_ data: Data, token: UUID, pixels: Int) -> UIImage? {
-        guard let decoded = decodeThumbnail(data, pixels: min(pixels, NeteaseAvatarSnapshot.maximumPixelSize)) else { return nil }
-        let image = UIImage(cgImage: decoded.cgImage)
-        cache.setObject(image, forKey: Key(token: token, pixels: pixels), cost: decoded.cost)
-        return image
-    }
-
-    static func loadImage(_ data: Data, token: UUID, pixels: Int) async -> UIImage? {
-        let key = Key(token: token, pixels: pixels)
-        if let image = cache.object(forKey: key) { return image }
-        let taskKey = TaskKey(token: token, pixels: pixels)
-        if let existing = inFlight[taskKey] { return await existing.value }
-        let task = Task<UIImage?, Never> {
-            let decoded = await Task.detached(priority: .utility) {
-                decodeThumbnail(data, pixels: pixels)
-            }.value
-            guard let decoded else { return nil }
-            let image = UIImage(cgImage: decoded.cgImage)
-            cache.setObject(image, forKey: key, cost: decoded.cost)
-            return image
-        }
-        inFlight[taskKey] = task
-        let image = await task.value
-        inFlight[taskKey] = nil
-        return image
-    }
-
-    private nonisolated static func decodeThumbnail(_ data: Data, pixels: Int) -> (cgImage: CGImage, cost: Int)? {
-        guard let thumbnail = ImageSourceThumbnail.image(data, maxPixels: pixels) else { return nil }
-        return (thumbnail, thumbnail.bytesPerRow * thumbnail.height)
-    }
-
-    private final class Key: NSObject {
-        let token: UUID
-        let pixels: Int
-        init(token: UUID, pixels: Int) { self.token = token; self.pixels = pixels }
-        override var hash: Int {
-            var hasher = Hasher()
-            hasher.combine(token)
-            hasher.combine(pixels)
-            return hasher.finalize()
-        }
-        override func isEqual(_ object: Any?) -> Bool {
-            guard let other = object as? Key else { return false }
-            return pixels == other.pixels && token == other.token
-        }
+            .accessibilityHidden(true)
     }
 }
 
 struct AccountButton: View {
-    @Environment(NeteaseAccount.self) private var account
+    @Environment(LxSourceStore.self) private var sources
     @Environment(\.colorScheme) private var colorScheme
     @State private var isPresented = false
 
     var body: some View {
         Button { isPresented = true } label: {
-            AccountAvatar(account: account, size: 36)
+            AccountAvatar(size: 36, enabledCount: sources.enabledScripts.count)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("账户")
+        .accessibilityLabel("设置")
         .accessibilityIdentifier("account.open")
         .sheet(isPresented: $isPresented) {
-            AccountPage(account: account)
+            AccountPage()
+                .environment(sources)
                 .preferredColorScheme(colorScheme)
                 .presentationSizing(.page)
         }
@@ -155,18 +42,24 @@ struct AccountButton: View {
 }
 
 struct SidebarAccountFooter: View {
-    @Environment(NeteaseAccount.self) private var account
+    @Environment(LxSourceStore.self) private var sources
     @Environment(\.colorScheme) private var colorScheme
     @State private var isPresented = false
 
     var body: some View {
         Button { isPresented = true } label: {
             HStack(spacing: 10) {
-                AccountAvatar(account: account, size: 30)
-                Text(account.profile?.nickname ?? "登录云音乐")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+                AccountAvatar(size: 30, enabledCount: sources.enabledScripts.count)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("音乐源")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(sources.enabledScripts.isEmpty ? "未导入脚本" : "\(sources.enabledScripts.count) 个已启用")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 16)
@@ -181,10 +74,11 @@ struct SidebarAccountFooter: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("账户")
+        .accessibilityLabel("设置")
         .accessibilityIdentifier("sidebar.account.open")
         .sheet(isPresented: $isPresented) {
-            AccountPage(account: account)
+            AccountPage()
+                .environment(sources)
                 .preferredColorScheme(colorScheme)
                 .presentationSizing(.page)
         }

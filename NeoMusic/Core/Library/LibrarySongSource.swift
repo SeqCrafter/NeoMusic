@@ -48,14 +48,14 @@ extension LibrarySongItem {
     }
 
     static func unavailable(_ id: String) -> Self {
-        if id.hasPrefix("netease:") {
-            return Self(id: id, title: "在线歌曲", artist: "登录原账号后可用", album: "", albumArtist: "", trackNumber: 0,
-                        artwork: .missing, unavailabilityReason: "请登录原网易云账号后重试")
+        if OnlineSongIdentity.hasReservedPrefix(id) {
+            return Self(id: id, title: "在线歌曲", artist: "该歌曲暂无可用音源", album: "", albumArtist: "", trackNumber: 0,
+                        artwork: .missing, unavailabilityReason: "该在线歌曲已不可用")
         }
         return Self(id: id, title: URL(fileURLWithPath: id).deletingPathExtension().lastPathComponent,
              artist: "文件不可用", album: "", albumArtist: "", trackNumber: 0, artwork: .missing,
              unavailabilityReason: "文件不可用")
     }
 
-    var isNeteaseCatalogSong: Bool { hasCatalogActions }
+    var isOnlineCatalogSong: Bool { hasCatalogActions }
 }

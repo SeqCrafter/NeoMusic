@@ -3,12 +3,6 @@ import FrontAMNavigation
 import FrontAMPlayer
 import SwiftUI
 
-extension EnvironmentValues {
-    @Entry var searchMusicIntegration: SearchMusicIntegration? = nil
-    @Entry var artistMusicIntegration: ArtistMusicIntegration? = nil
-    @Entry var homeMusicIntegration: HomeMusicIntegration? = nil
-}
-
 struct AppShell<Library: View>: View {
     @ViewBuilder var library: Library
     let detailDestination: (LibraryRoute) -> AnyView
@@ -22,6 +16,8 @@ struct AppShell<Library: View>: View {
     var libraryRuntime: LocalLibraryRuntime? = nil
     var searchContent: AnyView? = nil
     var searchDestination: ((LibraryRoute) -> AnyView)? = nil
+    var homeContent: AnyView? = nil
+    var homeDestination: ((LibraryRoute) -> AnyView)? = nil
     @State var selection = AppTab.library
     @State var libraryPath: [LibraryRoute] = []
     @State var isPlayerPresented = false
@@ -30,24 +26,19 @@ struct AppShell<Library: View>: View {
     @State private var playerPresentationColorScheme: ColorScheme = .dark
     @State private var isSidebarVisible = false
     @State private var tabNavigations = AppTabNavigationRegistry(initialTabs: [])
-    @State private var emptyHome = HomeContentModel()
-    @State private var emptyHeroDeck = HomeHeroDeckModel()
     @State private var playerActionsCache = PlayerActionsCache()
-    @Environment(\.homeMusicIntegration) private var home
-    @Environment(\.artistMusicIntegration) private var artists
-    @Environment(\.searchMusicIntegration) private var search
-    @Environment(NeteaseAccount.self) private var account
+    @Environment(SearchMusicIntegration.self) private var search: SearchMusicIntegration?
+    @Environment(LxMusicIntegration.self) private var lx: LxMusicIntegration?
+    @Environment(LxSourceStore.self) private var sourceStore: LxSourceStore?
     @AppStorage(AppDefaultsKey.immersiveModeEnabled) private var immersiveModeEnabled = false
+
     private var detailNavigation: LibraryDetailNavigation { tabNavigations.navigation(for: .library) }
+    private var resolvedSourceStore: LxSourceStore { sourceStore ?? .shared }
     private var playlistTabItems: [AppTabPlaylist] {
         playlistLibrary.playlists.compactMap { item in
             guard !item.isSystem, !item.isDownloadedSnapshot, !item.id.isEmpty, !item.id.contains(",") else { return nil }
             return AppTabPlaylist(id: item.id, title: item.title)
         }
-    }
-    private var artworkSessions: Set<UUID> {
-        Set([account.music?.sessionRevision, account.home?.sessionRevision,
-             account.artists?.sessionRevision, account.search?.sessionID].compactMap { $0 })
     }
     private var chromeColorScheme: ColorScheme? {
         tabNavigations.colorScheme(for: selection)
@@ -64,16 +55,12 @@ struct AppShell<Library: View>: View {
                 library: library.libraryToasts(toasts).playlistDeletionConfirmation(playlistLibrary),
                 destination: { route in
                     AnyView(LibraryStartupContent(runtime: libraryRuntime) {
-                        (artists?.destination(route) ?? detailDestination(route)).libraryToasts(toasts)
+                        detailDestination(route).libraryToasts(toasts)
                     })
                 },
                 initialPath: libraryPath, colorScheme: chromeColorScheme,
-                homeContent: AnyView(
-                    NeoMusicHomeFeedView(model: home?.model ?? emptyHome,
-                                         heroModel: home?.heroDeckModel ?? emptyHeroDeck)
-                        .libraryToasts(toasts)
-                ),
-                homeDestination: { AnyView((artists?.destination($0) ?? home?.destination(for: $0) ?? detailDestination($0)).libraryToasts(toasts)) },
+                homeContent: effectiveHomeContent,
+                homeDestination: { route in AnyView((homeDestination?(route) ?? detailDestination(route)).libraryToasts(toasts)) },
                 searchContent: effectiveSearchContent, searchDestination: searchDestination ?? searchDetail,
                 sectionNavigation: tabNavigations.navigation(for:), playlistTabs: playlistTabItems,
                 onSidebarVisibilityChange: { isSidebarVisible = $0 })
@@ -82,41 +69,28 @@ struct AppShell<Library: View>: View {
                 tabNavigations.prunePlaylists(keeping: Set(ids))
             }
             .ignoresSafeArea()
-            .sheet(isPresented: loginPresentation) {
-                AccountPage(account: account, initialRoute: .login, onLoginCompleted: finishSuccessfulLogin)
-                    .preferredColorScheme(presentationColorScheme)
-                    .presentationSizing(.page)
-            }
             .sheet(isPresented: $showsAudioQualitySettings) {
-                if let music = account.music {
-                    NavigationStack {
-                        MusicQualitySettingsPage(music: music, downloads: account.downloads)
-                            .toolbar {
-                                ToolbarItem(placement: .topBarTrailing) {
-                                    Button("关闭", systemImage: "xmark", role: .close) {
-                                        showsAudioQualitySettings = false
-                                    }
+                NavigationStack {
+                    MusicQualitySettingsPage()
+                        .environment(resolvedSourceStore)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("关闭", systemImage: "xmark", role: .close) {
+                                    showsAudioQualitySettings = false
                                 }
                             }
-                    }
-                    .modifier(MusicQualityFeedback())
-                    .environment(\.songRowPlayback, nowPlaying)
-                    .environment(\.libraryToastCenter, toasts)
-                    .preferredColorScheme(presentationColorScheme)
+                        }
                 }
-            }
-            .onChange(of: artworkSessions) { previous, current in
-                LocalArtworkImages.removeResolvedArtwork(sessions: previous.subtracting(current))
+                .modifier(MusicQualityFeedback())
+                .environment(\.songRowPlayback, nowPlaying)
+                .environment(\.libraryToastCenter, toasts)
+                .preferredColorScheme(presentationColorScheme)
             }
             .onChange(of: selection) { _, current in
                 AppLogger.navigation.notice("nav.tab tab=\(current.diagnosticLabel, privacy: .public)")
-                home?.cancelPendingNavigationActions()
             }
             .onChange(of: isPlayerPresented) { _, presented in
                 AppLogger.navigation.notice("nav.player presented=\(presented)")
-            }
-            .onChange(of: home != nil, initial: true) { _, _ in
-                home?.openNowPlaying = { isPlayerPresented = true }
             }
             .libraryToastFeedback(toasts)
             .addToPlaylistSheet(playlistLibrary, toasts: toasts, colorScheme: chromeColorScheme)
@@ -133,9 +107,13 @@ struct AppShell<Library: View>: View {
             .environment(playlistLibrary)
             .environment(\.libraryToastCenter, toasts)
             .environment(\.immersiveCollectionDetailEnabled, immersiveModeEnabled)
-            .environment(\.playlistSignInPage, { AnyView(AccountPage(account: account, initialRoute: .login).presentationSizing(.page)) })
+            .environment(\.playlistSignInPage, {
+                AnyView(AccountPage(initialRoute: .sources)
+                    .environment(resolvedSourceStore)
+                    .presentationSizing(.page))
+            })
             .environment(playerActionsCache.resolve(
-                hasAudioQuality: account.music != nil,
+                hasAudioQuality: !resolvedSourceStore.scripts.isEmpty,
                 openFromPlayer: openFromPlayer,
                 openAudioQuality: { showsAudioQualitySettings = true },
                 make: makePlayerActions
@@ -183,41 +161,37 @@ struct AppShell<Library: View>: View {
         }
     }
 
-    private var loginPresentation: Binding<Bool> {
-        Binding(get: {
-            home?.showsLogin == true || artists?.showsLogin == true || search?.showsLogin == true
-        }, set: { presented in
-            guard !presented else { return }
-            if home?.showsLogin == true { home?.loginDismissed() }
-            artists?.showsLogin = false
-            search?.showsLogin = false
-        })
-    }
-
-    private func finishSuccessfulLogin() {
-        if home?.showsLogin == true { home?.loginSucceeded() }
-        artists?.showsLogin = false
-        search?.showsLogin = false
+    private var effectiveHomeContent: AnyView {
+        if let homeContent { return homeContent }
+        guard let lx else { return AnyView(EmptyView()) }
+        return AnyView(LxHomeView(lx: lx)
+            .environment(resolvedSourceStore)
+            .environment(lx)
+            .environment(search)
+            .libraryToasts(toasts))
     }
 
     private var effectiveSearchContent: AnyView? {
         if let searchContent { return searchContent }
         guard let search else { return nil }
-        return AnyView(SearchPageView(model: search.model).environment(\.songMenuActions, search.songActions).libraryToasts(toasts))
+        return AnyView(SearchPageView(model: search.model)
+            .environment(\.songMenuActions, search.songActions)
+            .environment(resolvedSourceStore)
+            .libraryToasts(toasts))
     }
+
     private func searchDetail(_ route: LibraryRoute) -> AnyView {
         if case .searchCategory(let category) = route, let search {
             return AnyView(SearchCategoryPage(model: search.model, category: category).libraryToasts(toasts))
         }
-        if case .playlistFolder(let key) = route, key.hasPrefix("search-category:"), let search {
-            return AnyView(SearchCategoryPage(model: search.model, category: String(key.dropFirst("search-category:".count))).libraryToasts(toasts))
-        }
-        return AnyView((artists?.destination(route) ?? home?.destination(for: route) ?? detailDestination(route)).libraryToasts(toasts))
+        return AnyView(detailDestination(route).libraryToasts(toasts))
     }
+
     private var currentNavigation: LibraryDetailNavigation {
         if selection == .search, effectiveSearchContent == nil { return detailNavigation }
         return tabNavigations.navigation(for: selection)
     }
+
     private func openInCurrentTab(_ route: LibraryRoute, preview: LibraryNavigationPreview?) {
         if selection == .search, effectiveSearchContent == nil {
             selection = .library

@@ -2,15 +2,8 @@ import SwiftUI
 
 @main
 struct NeoMusicApp: App {
-    @UIApplicationDelegateAdaptor(DownloadBackgroundDelegate.self) private var downloadDelegate
     @State private var runtime: AppRuntime
     @Environment(\.scenePhase) private var scenePhase
-
-    private var account: NeteaseAccount { runtime.account }
-    private var onlineLibrary: OnlineLibraryIntegration { runtime.onlineLibrary }
-    private var artists: ArtistMusicIntegration { runtime.artists }
-    private var home: HomeMusicIntegration { runtime.home }
-    private var search: SearchMusicIntegration { runtime.search }
 
     init() {
         let interval = PerformanceDiagnostics.begin("AppInitialization")
@@ -21,8 +14,7 @@ struct NeoMusicApp: App {
             ArtworkImagePipeline.configureMemoryCache()
         }
         let runtime = AppRuntime.shared
-        LibraryNetworkAccess.configure(isOffline: { [music = runtime.account.music] in music?.isOffline == true },
-                                       toasts: runtime.container.toasts)
+        LibraryNetworkAccess.configure(isOffline: { false }, toasts: runtime.container.toasts)
         _runtime = State(initialValue: runtime)
         #if DEBUG
         if !DebugLaunchRouter.isPreviewLaunch { runtime.start() }
@@ -35,8 +27,9 @@ struct NeoMusicApp: App {
         WindowGroup {
             #if DEBUG
             if DebugLaunchRouter.isPreviewLaunch {
-                DebugLaunchRouter.previewRoot(account: account)
+                DebugLaunchRouter.previewRoot()
                     .environment(runtime.container.playlistLibrary)
+                    .environment(runtime.sources)
             } else {
                 libraryApp
             }
@@ -109,10 +102,6 @@ struct NeoMusicApp: App {
                 .keyboardShortcut("f", modifiers: .command)
             }
         }
-        .onChange(of: account.restoredPlaybackIdentity) { _, _ in runtime.completeRestoredPlayback() }
-        .onChange(of: account.profile?.userID) { _, _ in
-            if runtime.startupTask != nil { runtime.downloads.scheduleMetadataPublication() }
-        }
         .onChange(of: runtime.container.runtime.hasRestoredPlayback) { _, _ in runtime.completeRestoredPlayback() }
         .onChange(of: runtime.container.player.hasCurrent) { _, _ in runtime.completeRestoredPlayback() }
         .onChange(of: scenePhase) { previous, phase in runtime.sceneDidChange(from: previous, to: phase) }
@@ -121,10 +110,9 @@ struct NeoMusicApp: App {
     private var libraryApp: some View {
         runtime.container.app
             .overlay { LaunchReveal() }
-            .environment(account)
-            .environment(\.homeMusicIntegration, home)
-            .environment(\.artistMusicIntegration, artists)
-            .environment(\.searchMusicIntegration, search)
+            .environment(runtime.sources)
+            .environment(runtime.online)
+            .environment(runtime.search)
             .environment(\.artworkLoadAction, runtime.artworkLoadAction)
     }
 }

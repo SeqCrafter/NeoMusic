@@ -2,15 +2,11 @@ import SwiftUI
 import UIKit
 
 enum AccountRoute: Hashable {
-    case settings, login, quality, cache, tabs, developerMessage, checkUpdates
+    case sources, sourceDetail(String), quality, cache, tabs, developerMessage, checkUpdates
 }
 
 struct AccountPage: View {
-    let account: NeteaseAccount
-    private let authenticationEnabled: Bool
-    private let tabOrderDefaults: UserDefaults
-    private let onLoginCompleted: (() -> Void)?
-    private let startsInLogin: Bool
+    @Environment(LxSourceStore.self) private var sources
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -20,54 +16,44 @@ struct AccountPage: View {
     @AppStorage(AppTabOrder.hiddenKey) private var storedTabHidden: String?
     @State private var path: [AccountRoute]
 
-    init(account: NeteaseAccount, initialRoute: AccountRoute? = nil, authenticationEnabled: Bool = true,
-         tabOrderDefaults: UserDefaults = .standard, onLoginCompleted: (() -> Void)? = nil) {
-        self.account = account
-        self.authenticationEnabled = authenticationEnabled
-        self.tabOrderDefaults = tabOrderDefaults
-        self.onLoginCompleted = onLoginCompleted
-        let route = initialRoute == .login && !authenticationEnabled ? nil : initialRoute
-        self.startsInLogin = route == .login
-        _storedTabOrder = AppStorage(wrappedValue: AppTabOrder.defaultRaw, AppTabOrder.storageKey, store: tabOrderDefaults)
-        _storedTabHidden = AppStorage(AppTabOrder.hiddenKey, store: tabOrderDefaults)
-        _path = State(initialValue: route.map { [$0] } ?? [])
+    init(initialRoute: AccountRoute? = nil) {
+        _path = State(initialValue: initialRoute.map { [$0] } ?? [])
     }
 
     var body: some View {
         NavigationStack(path: $path) {
             List {
                 Section {
-                    NavigationLink(value: account.profile == nil ? AccountRoute.login : .settings) {
-                        SettingsAccountCard(account: account)
+                    NavigationLink(value: AccountRoute.sources) {
+                        SettingsRowLabel(
+                            title: "音乐源",
+                            systemImage: "music.note.house",
+                            detail: sourceSummary
+                        )
                     }
-                    .allowsHitTesting(authenticationEnabled || account.profile != nil)
-                    .accessibilityIdentifier("account.identity")
+                    .accessibilityIdentifier("account.sources")
+                } header: {
+                    Text("落雪音乐源")
                 } footer: {
-                    AccountValidationStatus(account: account) {
-                        if authenticationEnabled { path.append(.login) }
-                    }
+                    Text(sources.enabledScripts.isEmpty
+                        ? "导入 LX Music 自定义源脚本后即可搜索并播放音乐。"
+                        : "脚本按列表顺序依次尝试，可在「音乐源」中调整优先级、启用状态与音质。")
                 }
 
-                if let music = account.music {
-                    Section("播放与音频") {
-                        NavigationLink(value: AccountRoute.quality) {
-                            SettingsRowLabel(
-                                title: "音质与音效",
-                                systemImage: "waveform",
-                                detail: music.playbackQuality.title
-                            )
-                        }
-                        .accessibilityIdentifier("account.quality")
-
-                        NavigationLink(value: AccountRoute.cache) {
-                            SettingsRowLabel(
-                                title: "存储与缓存",
-                                systemImage: "internaldrive",
-                                detail: storageSummary(cache: music.streamCache, downloads: account.downloads)
-                            )
-                        }
-                        .accessibilityIdentifier("account.cache")
+                Section("播放与音频") {
+                    NavigationLink(value: AccountRoute.quality) {
+                        SettingsRowLabel(
+                            title: "音质与音效",
+                            systemImage: "waveform",
+                            detail: sources.playbackQuality.title
+                        )
                     }
+                    .accessibilityIdentifier("account.quality")
+
+                    NavigationLink(value: AccountRoute.cache) {
+                        SettingsRowLabel(title: "存储与缓存", systemImage: "internaldrive")
+                    }
+                    .accessibilityIdentifier("account.cache")
                 }
 
                 Section {
@@ -81,10 +67,7 @@ struct AccountPage: View {
                     .accessibilityIdentifier("account.tabs")
 
                     Toggle(isOn: $immersiveModeEnabled) {
-                        SettingsRowLabel(
-                            title: "沉浸模式",
-                            systemImage: "sparkles"
-                        )
+                        SettingsRowLabel(title: "沉浸模式", systemImage: "sparkles")
                     }
                     .accessibilityIdentifier("account.immersiveMode")
                 } header: {
@@ -95,10 +78,7 @@ struct AccountPage: View {
 
                 Section {
                     NavigationLink(value: AccountRoute.developerMessage) {
-                        SettingsRowLabel(
-                            title: "开发者留言板",
-                            systemImage: "text.bubble"
-                        )
+                        SettingsRowLabel(title: "开发者留言板", systemImage: "text.bubble")
                     }
                     .accessibilityIdentifier("account.developerMessage")
 
@@ -110,19 +90,11 @@ struct AccountPage: View {
                         )
                     }
                     .accessibilityIdentifier("account.checkUpdates")
-
-                    AccountDiagnosticsExportRow(account: account)
                 } header: {
                     Text("关于与支持")
                 } footer: {
-                    Text("诊断日志仅导出最近 15 分钟的脱敏运行记录，不包含登录凭证、手机号或歌名等隐私信息。")
+                    Text("NeoMusic 不需要登录任何账户，也不会收集你的搜索与收听记录。")
                 }
-
-                #if DEBUG
-                Section("调试工具") {
-                    AccountHomeBlocksProbeRow(account: account)
-                }
-                #endif
             }
             .listStyle(.insetGrouped)
             .navigationTitle("设置")
@@ -135,55 +107,37 @@ struct AccountPage: View {
             }
             .navigationDestination(for: AccountRoute.self) { route in
                 switch route {
+                case .sources:
+                    LxSourceSettingsPage()
+                case .sourceDetail(let id):
+                    LxSourceDetailPage(scriptID: id)
                 case .quality:
-                    if let music = account.music { MusicQualitySettingsPage(music: music, downloads: account.downloads) }
+                    MusicQualitySettingsPage()
                 case .cache:
-                    if let music = account.music {
-                        PlaybackCacheSettingsPage(cache: music.streamCache, downloads: account.downloads)
-                    }
-                case .settings:
-                    AccountSettingsPage(account: account, authenticationEnabled: authenticationEnabled)
+                    PlaybackStorageSettingsPage()
                 case .tabs:
-                    TabOrderPage(defaults: tabOrderDefaults)
+                    TabOrderPage()
                 case .developerMessage:
                     DeveloperMessagePage()
                 case .checkUpdates:
                     AppUpdatePage()
-                case .login:
-                    if authenticationEnabled {
-                        NeteaseLoginPage(
-                            account: account,
-                            onClose: startsInLogin && path == [.login] ? { dismiss() } : nil
-                        ) {
-                            if let onLoginCompleted { onLoginCompleted() }
-                            else if startsInLogin { dismiss() }
-                            else { path.removeAll() }
-                        }
-                    }
                 }
             }
             .accessibilityIdentifier("account.page")
         }
-        .modifier(MusicQualityFeedback(isVisible: path.contains(.quality)))
         .onAppear {
             AppLogger.navigation.notice("nav.account.open")
         }
-        .task(id: account.music?.sessionRevision) {
-            async let refreshCache: Void = account.music?.streamCache.refreshUsage() ?? ()
-            async let refreshDownloads: Void = account.downloads?.refreshDownloadedStorage() ?? ()
-            _ = await (refreshCache, refreshDownloads)
-        }
         .onChange(of: path) { _, current in
-            if !authenticationEnabled, current.contains(.login) {
-                path.removeAll { $0 == .login }
-                return
-            }
             let destination = current.last.map(Self.diagnosticRouteName) ?? "root"
             AppLogger.navigation.notice("nav.account.route page=\(destination, privacy: .public)")
         }
-        .onChange(of: account.profile?.userID) { previous, current in
-            if previous != nil, current == nil { path.removeAll() }
-        }
+    }
+
+    private var sourceSummary: String {
+        if sources.scripts.isEmpty { return "未导入" }
+        let enabled = sources.enabledScripts.count
+        return "\(enabled)/\(sources.scripts.count) 个已启用"
     }
 
     private var immersiveModeDescription: String {
@@ -201,15 +155,10 @@ struct AccountPage: View {
         return AppTabOrder.visible(order: storedTabOrder, hidden: storedTabHidden, playlists: playlistIDs).count + 1
     }
 
-    private func storageSummary(cache: OnlineAudioCacheStore, downloads: NeteaseDownloadStore?) -> String {
-        let total = cache.cachedBytes + (downloads?.downloadedStorage.totalBytes ?? 0)
-        return ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
-    }
-
     private static func diagnosticRouteName(_ route: AccountRoute) -> String {
         switch route {
-        case .settings: "settings"
-        case .login: "login"
+        case .sources: "sources"
+        case .sourceDetail: "source_detail"
         case .quality: "quality"
         case .cache: "cache"
         case .tabs: "tabs"
@@ -264,443 +213,6 @@ private struct SettingsRowLabel: View {
                 }
             }
         }
-    }
-}
-
-private struct SettingsAccountCard: View {
-    let account: NeteaseAccount
-    @Environment(\.dynamicTypeSize) private var textSize
-
-    var body: some View {
-        HStack(spacing: 14) {
-            AccountAvatar(account: account, size: 56)
-                .overlay {
-                    Circle()
-                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-                }
-                .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(primaryTitle)
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(textSize.isAccessibilitySize ? 2 : 1)
-
-                HStack(spacing: 5) {
-                    Image("AccountBrandIcon")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 14, height: 14)
-                        .clipShape(.rect(cornerRadius: 3))
-                        .accessibilityHidden(true)
-
-                    Text(subtitleText)
-                        .font(.footnote)
-                        .foregroundStyle(subtitleColor)
-                        .lineLimit(textSize.isAccessibilitySize ? 2 : 1)
-                }
-            }
-
-            Spacer(minLength: 0)
-        }
-        .padding(.vertical, 6)
-    }
-
-    private var primaryTitle: String {
-        if let nickname = account.profile?.nickname {
-            return nickname
-        }
-        return account.validationState == .requiresLogin ? "重新登录网易云音乐" : "登录网易云音乐"
-    }
-
-    private var subtitleText: String {
-        if account.profile != nil {
-            switch account.validationState {
-            case .valid: return "网易云音乐 · 已登录"
-            case .validating: return "网易云音乐 · 正在验证…"
-            case .unverified: return "网易云音乐 · 状态未验证"
-            case .requiresLogin: return "网易云音乐 · 需要重新登录"
-            case .signedOut: return "网易云音乐"
-            }
-        }
-        return "网易云音乐 · 同步歌单、喜爱与无损音质"
-    }
-
-    private var subtitleColor: Color {
-        account.validationState == .requiresLogin ? .orange : .secondary
-    }
-}
-
-private struct AccountDiagnosticsExportRow: View {
-    let account: NeteaseAccount
-    @Environment(\.dynamicTypeSize) private var textSize
-    @State private var isCollecting = false
-    @State private var isPresentingShareSheet = false
-    @State private var exportFailed = false
-    @State private var shareSource = DiagnosticsShareSource()
-
-    var body: some View {
-        Button {
-            isCollecting = true
-        } label: {
-            HStack(spacing: 12) {
-                SettingsRowIcon(systemImage: "doc.text.magnifyingglass")
-                if textSize.isAccessibilitySize {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("导出诊断日志")
-                            .foregroundStyle(.primary)
-                        if isCollecting {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Text("最近 15 分钟")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
-                    Spacer(minLength: 0)
-                } else {
-                    Text("导出诊断日志")
-                        .foregroundStyle(.primary)
-                        .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
-                    Spacer(minLength: 8)
-                    if isCollecting {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Text("最近 15 分钟")
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-            }
-        }
-        .background { DiagnosticsShareAnchor(source: shareSource) }
-        .disabled(isCollecting || isPresentingShareSheet)
-        .accessibilityIdentifier("account.exportDiagnostics")
-        .task(id: isCollecting) {
-            guard isCollecting, !Task.isCancelled else { return }
-            let environment = makeEnvironment()
-            do {
-                let fileURL = try await DiagnosticsLogExporter.writeTemporaryReport(environment: environment)
-                if Task.isCancelled {
-                    DiagnosticsLogExporter.removeTemporaryReport(at: fileURL)
-                    return
-                }
-                isCollecting = false
-                isPresentingShareSheet = true
-                let presented = shareSource.share(fileURL) {
-                    DiagnosticsLogExporter.removeTemporaryReport(at: fileURL)
-                    isPresentingShareSheet = false
-                }
-                if !presented {
-                    DiagnosticsLogExporter.removeTemporaryReport(at: fileURL)
-                    isPresentingShareSheet = false
-                    exportFailed = true
-                }
-            } catch is CancellationError {
-                return
-            } catch let urlError as URLError where urlError.code == .cancelled {
-                return
-            } catch {
-                guard !Task.isCancelled else { return }
-                isCollecting = false
-                exportFailed = true
-            }
-        }
-        .alert("无法导出诊断日志", isPresented: $exportFailed) {
-            Button("好", role: .cancel) {}
-        }
-    }
-
-    private func makeEnvironment() -> DiagnosticsLogExporter.Environment {
-        let rawBuild = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let buildNumber = rawBuild.isEmpty ? "unknown" : rawBuild
-        #if DEBUG
-        let buildConfiguration = "debug"
-        #else
-        let buildConfiguration = "release"
-        #endif
-        let device = UIDevice.current
-        let idiom: String = switch device.userInterfaceIdiom {
-        case .phone: "phone"
-        case .pad: "pad"
-        default: "other"
-        }
-        let networkStatus: String = if let music = account.music {
-            music.isOffline ? "offline" : (music.isCellular ? "cellular" : "wifi")
-        } else {
-            "unknown"
-        }
-        let accountState: String = switch account.validationState {
-        case .signedOut: "signed_out"
-        case .validating: "validating"
-        case .valid: "signed_in"
-        case .unverified: "unverified"
-        case .requiresLogin: "requires_login"
-        }
-        return DiagnosticsLogExporter.Environment(
-            appVersion: Bundle.main.neoMusicShortVersion,
-            buildNumber: buildNumber,
-            buildConfiguration: buildConfiguration,
-            osVersion: "\(device.systemName) \(device.systemVersion)",
-            deviceModel: DiagnosticsLogExporter.Environment.hardwareModel(),
-            deviceIdiom: idiom,
-            networkStatus: networkStatus,
-            accountState: accountState,
-            wifiQuality: account.music?.wifiQuality.rawValue,
-            cellularQuality: account.music?.cellularQuality.rawValue,
-            downloadQuality: account.downloads?.quality.rawValue,
-            downloadAllowsCellular: account.downloads?.allowsCellular,
-            immersiveMode: UserDefaults.standard.bool(forKey: AppDefaultsKey.immersiveModeEnabled),
-            autoMixEnabled: UserDefaults.standard.bool(forKey: AppDefaultsKey.autoMixEnabled)
-        )
-    }
-}
-
-@MainActor
-private final class DiagnosticsShareSource {
-    weak var view: UIView?
-
-    func share(_ fileURL: URL, onDismiss: @escaping @MainActor () -> Void) -> Bool {
-        guard let view, let presenter = Self.topPresenter(for: view),
-              presenter.presentedViewController == nil else { return false }
-        let activity = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
-        activity.completionWithItemsHandler = { _, _, _, _ in
-            Task { @MainActor in onDismiss() }
-        }
-        if let popover = activity.popoverPresentationController {
-            popover.sourceView = view
-            popover.sourceRect = view.bounds
-            popover.permittedArrowDirections = [.up, .down]
-        }
-        presenter.present(activity, animated: true)
-        return true
-    }
-
-    private static func topPresenter(for view: UIView) -> UIViewController? {
-        var responder: UIResponder? = view
-        while let current = responder {
-            if let controller = current as? UIViewController {
-                var top = controller
-                while let presented = top.presentedViewController, !presented.isBeingDismissed {
-                    top = presented
-                }
-                return top
-            }
-            responder = current.next
-        }
-        return nil
-    }
-}
-
-private struct DiagnosticsShareAnchor: UIViewRepresentable {
-    let source: DiagnosticsShareSource
-
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
-        view.isUserInteractionEnabled = false
-        view.accessibilityElementsHidden = true
-        return view
-    }
-
-    func updateUIView(_ view: UIView, context: Context) {
-        source.view = view
-    }
-}
-
-#if DEBUG
-
-private struct AccountHomeBlocksProbeRow: View {
-    let account: NeteaseAccount
-    @State private var isPresented = false
-
-    var body: some View {
-        Button {
-            isPresented = true
-        } label: {
-            SettingsRowLabel(
-                title: "查看主页接口原始板块",
-                systemImage: "list.bullet.rectangle.portrait"
-            )
-        }
-        .sheet(isPresented: $isPresented) {
-            AccountHomeBlocksProbeSheet(account: account)
-        }
-    }
-}
-
-private struct AccountHomeBlocksProbeSheet: View {
-    let account: NeteaseAccount
-    @Environment(\.dismiss) private var dismiss
-    @State private var reportText = ""
-    @State private var errorMessage: String?
-    @State private var isLoading = false
-    @State private var reloadToken = 0
-    @State private var copied = false
-
-    var body: some View {
-        NavigationStack {
-            Group {
-                if isLoading && reportText.isEmpty {
-                    ProgressView("正在拉取主页接口原始板块…")
-                } else if let errorMessage, reportText.isEmpty {
-                    ContentUnavailableView {
-                        Label("拉取失败", systemImage: "exclamationmark.triangle")
-                    } description: {
-                        Text(errorMessage)
-                    } actions: {
-                        Button("重试") { reloadToken += 1 }
-                    }
-                } else {
-                    ScrollView {
-                        Text(reportText)
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(16)
-                    }
-                }
-            }
-            .navigationTitle("主页原始板块列表")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("关闭") { dismiss() }
-                }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button(copied ? "已复制" : "复制") {
-                        UIPasteboard.general.string = reportText
-                        copied = true
-                    }
-                    .disabled(reportText.isEmpty)
-                    Button("刷新", systemImage: "arrow.clockwise") {
-                        copied = false
-                        reloadToken += 1
-                    }
-                    .disabled(isLoading)
-                }
-            }
-            .task(id: reloadToken) {
-                guard !Task.isCancelled else { return }
-                isLoading = true
-                errorMessage = nil
-                guard let home = account.home else {
-                    errorMessage = "主页服务尚未初始化。"
-                    isLoading = false
-                    return
-                }
-                do {
-                    let report = try await home.rawFeedDiagnosticReport()
-                    guard !Task.isCancelled else { return }
-                    reportText = report
-                    isLoading = false
-                } catch is CancellationError {
-                    return
-                } catch let urlError as URLError where urlError.code == .cancelled {
-                    return
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    errorMessage = error.localizedDescription
-                    isLoading = false
-                }
-            }
-        }
-    }
-}
-#endif
-
-private struct AccountSettingsPage: View {
-    let account: NeteaseAccount
-    let authenticationEnabled: Bool
-    @Environment(\.dynamicTypeSize) private var textSize
-    @State private var confirmsLogout = false
-    @State private var logoutError: String?
-
-    var body: some View {
-        List {
-            Section {
-                detailRow("昵称", value: account.profile?.nickname ?? "")
-                    .listRowInsets(rowInsets)
-                detailRow("网易云 ID", value: account.profile.map { String($0.userID) } ?? "")
-                    .listRowInsets(rowInsets)
-            }
-
-            Section {
-                NavigationLink(value: AccountRoute.login) {
-                    Text(account.validationState == .requiresLogin ? "重新登录" : "切换账号")
-                        .foregroundStyle(.blue)
-                        .frame(minHeight: 62, alignment: .leading)
-                }
-                .listRowInsets(rowInsets)
-                .disabled(account.isLoggingOut)
-                .allowsHitTesting(authenticationEnabled)
-                .accessibilityIdentifier("account.switch")
-            } footer: {
-                AccountValidationStatus(account: account)
-            }
-
-            Section {
-                Button(role: .destructive) { confirmsLogout = true } label: {
-                    HStack {
-                        Text(account.isLoggingOut ? "正在退出登录…" : "退出登录")
-                        Spacer()
-                        if account.isLoggingOut { ProgressView() }
-                    }
-                    .frame(minHeight: 62)
-                }
-                .listRowInsets(rowInsets)
-                .disabled(account.isLoggingOut)
-                .accessibilityIdentifier("account.logout")
-            }
-        }
-        .listStyle(.insetGrouped)
-        .contentMargins(.horizontal, 20, for: .scrollContent)
-        .listSectionSpacing(16)
-        .navigationTitle("账户设置")
-        .navigationBarTitleDisplayMode(.inline)
-        .alert("", isPresented: $confirmsLogout) {
-            Button("退出登录", role: .destructive) {
-                Task {
-                    do { try await account.logout() }
-                    catch is CancellationError { }
-                    catch { logoutError = error.localizedDescription }
-                }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("退出网易云音乐？退出后仍可使用本地音乐。")
-        }
-        .alert("退出未完成", isPresented: Binding(get: { logoutError != nil }, set: {
-            if !$0 { logoutError = nil }
-        })) {
-            Button("好", role: .cancel) { logoutError = nil }
-        } message: {
-            Text(logoutError ?? "")
-        }
-        .accessibilityIdentifier("account.settings")
-    }
-
-    private var rowInsets: EdgeInsets {
-        EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
-    }
-
-    private func detailRow(_ title: LocalizedStringKey, value: String) -> some View {
-        let layout = textSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-            : AnyLayout(HStackLayout())
-        return layout {
-            Text(title)
-            if !textSize.isAccessibilitySize { Spacer(minLength: 16) }
-            Text(value).foregroundStyle(.secondary)
-                .multilineTextAlignment(textSize.isAccessibilitySize ? .leading : .trailing)
-        }
-        .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue(value)
     }
 }
 
@@ -823,79 +335,3 @@ private struct TabOrderPage: View {
         }
     }
 }
-
-private struct AccountValidationStatus: View {
-    let account: NeteaseAccount
-    var login: (() -> Void)? = nil
-
-    var body: some View {
-        if hasContent {
-            VStack(alignment: .leading, spacing: 8) {
-                if account.validationState == .validating {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("正在验证账户…")
-                    }
-                }
-                if let error = account.error {
-                    AccountErrorMessage(message: error, technicalDetails: account.errorTechnicalDetails)
-                }
-                if account.validationState == .unverified {
-                    Button("重新验证") { Task { await account.revalidate() } }
-                        .foregroundStyle(.tint)
-                } else if account.validationState == .requiresLogin, let login {
-                    Button("重新登录", action: login)
-                        .foregroundStyle(.tint)
-                }
-            }
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 4)
-        }
-    }
-
-    private var hasContent: Bool {
-        account.validationState == .validating || account.error != nil ||
-        account.validationState == .unverified ||
-        (account.validationState == .requiresLogin && login != nil)
-    }
-}
-
-struct AccountErrorMessage: View {
-    let message: String
-    let technicalDetails: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(message)
-            if let technicalDetails {
-                DisclosureGroup("技术详情") {
-                    Text(technicalDetails)
-                        .font(.caption.monospaced())
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .foregroundStyle(.secondary)
-            }
-        }
-    }
-}
-
-#if DEBUG
-#Preview("账户验证错误") {
-    List {
-        Section {
-            Label("网易云账户", systemImage: "person.crop.circle")
-        } footer: {
-            VStack(alignment: .leading, spacing: 8) {
-                AccountErrorMessage(message: NeteaseAccountError.keychain(-34018).localizedDescription,
-                                    technicalDetails: NeteaseAccountError.keychain(-34018).technicalDetails)
-                Button("重新验证") {}.foregroundStyle(.tint)
-            }
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-        }
-    }
-    .listStyle(.insetGrouped)
-}
-#endif

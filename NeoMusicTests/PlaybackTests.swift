@@ -921,8 +921,8 @@ final class PlaybackTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let cases: [(Error, String)] = [
-            (NeteaseAccountError.authenticationRequired, "请登录网易云音乐。"),
-            (NeteaseMusicError.unavailable, "此歌曲当前没有可用的完整音源。"),
+            (LxMusicError.noSourceAvailable, "请先在「设置 → 音乐源」导入落雪音乐源脚本。"),
+            (LxMusicError.unsupportedSource("QQ音乐"), "当前启用的音乐源脚本不支持 QQ音乐 平台的歌曲。"),
             (CocoaError(.fileReadNoSuchFile), "文件已移除或不可用"),
         ]
         for (error, expected) in cases {
@@ -1232,7 +1232,7 @@ final class PlaybackTests: XCTestCase {
             model.isPlayingDownloadedResource = current != seed
             model.repeatMode = .all
             let generation = model.playbackGeneration
-            let id = HomeMusicIntegration.currentOnlineSongID(current, owner: "42") { $0 == "Music/download.flac" ? 1 : nil }
+            let id: Int64? = current.onlineSongID ?? (current.id == "Music/download.flac" ? 1 : nil)
             var starts = 0
             func apply(_ batch: [LibrarySongItem]) {
                 model.requestSimilarStation(batch, seedID: 1, currentSongID: id, from: "相似歌曲",
@@ -1305,7 +1305,7 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(NeoMusicPlaybackSource(model: model).automaticContinuationDescription, "来自我的歌单")
     }
 
-    func testDownloadedNeteaseHeartModeQualityBadgeAndSimilarMenuWiring() async throws {
+    func testDownloadedHeartModeQualityBadgeAndSimilarMenuWiring() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         let storeDir = root.appending(path: "store", directoryHint: .isDirectory)
         let audioDir = root.appending(path: "Music", directoryHint: .isDirectory)
@@ -1327,23 +1327,6 @@ final class PlaybackTests: XCTestCase {
             albumArtist: "歌手",
             trackNumber: 1,
             artwork: .missing
-        )
-
-        // Heart Mode seed resolution for downloaded NetEase track vs pure local file.
-        XCTAssertEqual(
-            HomeMusicIntegration.currentOnlineSongID(
-                downloadedSong,
-                owner: "42",
-                downloadedOnlineSongID: { $0 == downloadedRelPath ? 9001 : nil }
-            ),
-            9001
-        )
-        XCTAssertNil(
-            HomeMusicIntegration.currentOnlineSongID(
-                pureLocalSong,
-                owner: "42",
-                downloadedOnlineSongID: { $0 == downloadedRelPath ? 9001 : nil }
-            )
         )
 
         let suite = "PlaybackTests.\(UUID().uuidString)"
@@ -1374,7 +1357,7 @@ final class PlaybackTests: XCTestCase {
                 if id == onlineSong.id || id == downloadedRelPath {
                     return PlaybackResource(
                         url: root.appending(path: downloadedRelPath),
-                        quality: NeteaseMusicQuality.lossless.rawValue,
+                        quality: LxMusicQuality.flac.rawValue,
                         isDownloaded: true
                     )
                 }
@@ -1394,16 +1377,16 @@ final class PlaybackTests: XCTestCase {
         let badge = try XCTUnwrap(actions.audioQuality(for: onlineTrack))
         XCTAssertEqual(badge.kind, .localFile)
         XCTAssertEqual(badge.title, "WAV")
-        XCTAssertEqual(badge.detail, "已下载 · 无损")
+        XCTAssertEqual(badge.detail, "已下载 · 无损（FLAC）")
 
         XCTAssertTrue(container.player.displaysDownloadedQuality())
-        XCTAssertEqual(MusicQualitySettingsPage.actualQuality(for: container.player), "已下载（无损）")
+        XCTAssertEqual(MusicQualitySettingsPage.actualQuality(for: container.player), "已下载（WAV）")
 
         // The download record still exists while a cached online file is loaded.
         let cachedURL = root.appending(path: "cached.wav")
         _ = try PlayerTestFixtures.silentAudio(at: cachedURL, seconds: 10)
         container.player.configurePlayback(resolveResource: { _ in
-            PlaybackResource(url: cachedURL, quality: NeteaseMusicQuality.high.rawValue)
+            PlaybackResource(url: cachedURL, quality: LxMusicQuality.k320.rawValue)
         }, persistenceURL: storeDir.appending(path: "queue.json"))
         container.player.play([onlineSong], from: "云端歌单", shuffled: false)
         await container.player.waitForResourceResolution()
@@ -1411,7 +1394,7 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(container.player.loadedAudioFileURL, cachedURL)
         XCTAssertFalse(container.player.displaysDownloadedQuality())
         XCTAssertEqual(actions.audioQuality(for: onlineTrack)?.kind, .high)
-        XCTAssertEqual(MusicQualitySettingsPage.actualQuality(for: container.player), NeteaseMusicQuality.high.title)
+        XCTAssertEqual(MusicQualitySettingsPage.actualQuality(for: container.player), "高品质（320k）")
 
         // Player & song menu "播放相似歌曲": enabled for online + downloaded NetEase, hidden for pure local.
         let downloadedTrack = PlayerTrack(id: downloadedSong.id, title: downloadedSong.title, artists: "", albumTitle: "", coverURL: nil, duration: 2)

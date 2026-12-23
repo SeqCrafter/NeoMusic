@@ -11,12 +11,7 @@ extension AppContainer {
         return PlayerActions(
             isFavorite: { id in self.playerNavigationSong(id: id).map(self.resolvingFavorite)?.isFavorite == true },
             toggleFavorite: { id in
-                guard let song = self.playerNavigationSong(id: id) else {
-                    if OnlineSongIdentity.hasReservedPrefix(id), LibraryNetworkAccess.allowOnlineAction() {
-                        self.toasts.show(.error("请登录原网易云账号后重试"))
-                    }
-                    return
-                }
+                guard let song = self.playerNavigationSong(id: id) else { return }
                 self.songLibrary.setFavorite(id, !self.resolvingFavorite(song).isFavorite)
             },
             addToPlaylist: { id in
@@ -32,34 +27,14 @@ extension AppContainer {
             },
             openArtist: { id in
                 guard let song = self.playerNavigationSong(id: id) else { return }
-                if let ref = song.artistReferences.first(where: { (CatalogRouteIdentity.parseArtistID($0.id) ?? 0) > 0 }) { openRoute(.artist(ref.id)) }
-                else if song.isNeteaseCatalogSong || self.catalog.downloadedOnlineSongID?(id) != nil {
-                    guard NeteaseSongPayload.realText(song.artist) != nil else { return }
-                    self.catalog.openSongArtist?(song, nil, openRoute)
-                }
-                else if let route = self.localArtistRoutes(for: song).first?.route { openRoute(route) }
+                if let route = self.localArtistRoutes(for: song).first?.route { openRoute(route) }
             }, artistNames: { id in
                 guard let song = self.playerNavigationSong(id: id) else { return [] }
-                let refs = song.artistReferences
-                    .filter { (CatalogRouteIdentity.parseArtistID($0.id) ?? 0) > 0 }
-                    .map(\.name)
-                if !refs.isEmpty { return refs }
-                if song.isNeteaseCatalogSong || self.catalog.downloadedOnlineSongID?(id) != nil {
-                    return NeteaseSongPayload.realText(song.artist).map { [$0] } ?? []
-                }
                 return self.localArtistRoutes(for: song).map(\.name)
             }, openNamedArtist: { id, name in
                 guard let song = self.playerNavigationSong(id: id) else { return }
-                guard NeteaseSongPayload.realText(name) != nil else { return }
-                if let ref = song.artistReferences.first(where: {
-                    (CatalogRouteIdentity.parseArtistID($0.id) ?? 0) > 0 && $0.name == name
-                }) { openRoute(.artist(ref.id)) }
-                else if song.isNeteaseCatalogSong || self.catalog.downloadedOnlineSongID?(id) != nil { self.catalog.openSongArtist?(song, name, openRoute) }
-                else if let route = self.localArtistRoutes(for: song).first(where: { $0.name == name })?.route { openRoute(route) }
-            }, prepareFavoriteFeedback: { LibraryHaptics.prepareSuccess() }, feedback: { LibraryHaptics.success() }, notify: { self.toasts.show(LibraryToast($0)) }, completesFavoriteSynchronously: { id in
-                guard let song = self.visibleLibrarySong(id: id) else { return false }
-                return !self.favoriteRequiresAccount(song)
-            }, audioQuality: { id in
+                if let route = self.localArtistRoutes(for: song).first(where: { $0.name == name })?.route { openRoute(route) }
+            }, prepareFavoriteFeedback: { LibraryHaptics.prepareSuccess() }, feedback: { LibraryHaptics.success() }, notify: { self.toasts.show(LibraryToast($0)) }, completesFavoriteSynchronously: { _ in true }, audioQuality: { id in
                 guard self.player.hasCurrent, self.player.current.id == id else { return nil }
                 let downloadedPath = self.songLibrary.downloadedFileID?(id)
                 let isDownloaded = self.player.displaysDownloadedQuality(fileExists: downloadedPath != nil)
@@ -73,7 +48,7 @@ extension AppContainer {
                     } else {
                         nil
                     }
-                    let qualityTitle = self.player.actualQuality.flatMap { NeteaseMusicQuality(rawValue: $0)?.title }
+                    let qualityTitle = self.player.actualQuality.flatMap { LxMusicQuality.parse($0) }.map { "\($0.title)（\($0.detailTitle)）" }
                     let detail = isDownloaded ? (qualityTitle.map { "已下载 · \($0)" } ?? "已下载") : nil
                     if let fileURL, let localQuality = PlayerAudioQuality.localFile(fileURL, detail: detail) {
                         return localQuality
@@ -86,21 +61,15 @@ extension AppContainer {
                     return nil
                 }
                 guard let value = self.player.actualQuality,
-                      let quality = NeteaseMusicQuality(rawValue: value) else { return nil }
+                      let quality = LxMusicQuality.parse(value) else { return nil }
                 let kind: PlayerAudioQuality.Kind = switch quality {
-                    case .standard: .standard
-                    case .high: .high
-                    case .lossless: .lossless
-                    case .hiRes: .hiRes
+                    case .k128: .standard
+                    case .k320: .high
+                    case .flac: .lossless
+                    case .flac24bit: .hiRes
                 }
-                return PlayerAudioQuality(title: quality.title, kind: kind)
-            }, openAudioQualitySettings: openAudioQualitySettings, playSimilar: { track in
-                guard let song = self.playerSimilarSong(id: track.id) else { return }
-                self.playSimilarSongs?(song)
-            }, canPlaySimilar: { track in
-                guard let song = self.playerSimilarSong(id: track.id) else { return false }
-                return self.supportsSimilarSongs?(song) == true
-            })
+                return PlayerAudioQuality(title: "\(quality.title)（\(quality.detailTitle)）", kind: kind)
+            }, openAudioQualitySettings: openAudioQualitySettings)
     }
 
     private func playerSimilarSong(id: String) -> LibrarySongItem? {
@@ -139,7 +108,7 @@ extension AppContainer {
         guard let current = collection(route) else { return }
         guard case .playlist(let id) = route, let item = playlistLibrary.playlist(id),
               !item.isDownloadedSnapshot,
-              item.sourceOwnerID != nil || playlistLibrary.onlineHasMore.contains(id) || (item.isSystem && playbackAccountID != nil),
+              item.sourceOwnerID != nil || playlistLibrary.onlineHasMore.contains(id),
               !playlistLibrary.loadedOnlinePlaylistIDs.contains(id) || playlistLibrary.onlineHasMore.contains(id) else {
             perform(current)
             return
@@ -158,7 +127,7 @@ extension AppContainer {
         let complete = playlistLibrary.completeOnlinePlaylist
         let load = playlistLibrary.loadOnlinePlaylist
         guard complete != nil || load != nil else {
-            toasts.show(.error("请登录网易云账号后重试"))
+            perform(current)
             return
         }
         beforeLoading()
@@ -314,7 +283,7 @@ extension AppContainer {
     }
 
     func favoriteRequiresAccount(_ song: LibrarySongItem) -> Bool {
-        song.isOnline || song.displaySource.isCatalogGuest || catalog.downloadedOnlineSongID?(song.id) != nil
+        song.isOnline || song.displaySource.isCatalogGuest
     }
 
     private var songActions: SongMenuActions {
@@ -340,18 +309,13 @@ extension AppContainer {
             albumPreview: songAlbumPreview,
             openAlbum: { song, open in
                 if let albumID = song.onlineAlbumID, albumID > 0 { open(.album(song.albumID)) }
-                else if song.isNeteaseCatalogSong || self.catalog.downloadedOnlineSongID?(song.id) != nil { self.catalog.openSongAlbum?(song, open) }
                 else if !LibraryMetadataPlaceholder.isMissing(song.album) { open(.album(song.albumID)) }
             },
             openArtist: { song, open in
                 if let ref = song.artistReferences.first(where: { (CatalogRouteIdentity.parseArtistID($0.id) ?? 0) > 0 }) { open(.artist(ref.id)) }
-                else if song.isNeteaseCatalogSong || self.catalog.downloadedOnlineSongID?(song.id) != nil {
-                    guard NeteaseSongPayload.realText(song.artist) != nil else { return }
-                    self.catalog.openSongArtist?(song, nil, open)
-                }
             },
             notify: { self.toasts.show($0) },
-            isAsynchronousFavorite: favoriteRequiresAccount,
+            isAsynchronousFavorite: { _ in false },
             playSimilar: { self.playSimilarSongs?($0) },
             supportsSimilarSongs: { self.supportsSimilarSongs?($0) == true }
         )
@@ -476,16 +440,9 @@ extension AppContainer {
             } else { ContentUnavailableView("专辑已不可用", systemImage: "square.stack") }
         case .downloadedPlaylist(let id):
             let tracks = downloadedPlaylistSongs(id)
-            RadarPlaylistDetailScope(
-                playlistID: id,
-                library: playlistLibrary,
-                fallbackTheme: nil,
-                disabled: false
-            ) {
-                PlaylistDetailView(playlistID: id, library: self.playlistLibrary, songs: [],
-                                   loadsOnlineDetailOnAppearance: false, downloadedTracks: tracks)
-                    .environment(\.collectionMenuActions, self.downloadedMenuActions)
-            }
+            PlaylistDetailView(playlistID: id, library: self.playlistLibrary, songs: [],
+                               loadsOnlineDetailOnAppearance: false, downloadedTracks: tracks)
+                .environment(\.collectionMenuActions, self.downloadedMenuActions)
         case .downloadedArtist(let id):
             if let artist = downloadedArtists.first(where: { $0.id == id }) {
                 LibraryArtistDetailView(artist: artist, beginPlay: { shuffled in
@@ -517,17 +474,10 @@ extension AppContainer {
         case .playlist(let id):
             if id == "favorites" { LocalFavoritesDetail(container: self) }
             else {
-                RadarPlaylistDetailScope(
-                    playlistID: id,
-                    library: playlistLibrary,
-                    fallbackTheme: nil,
-                    disabled: false
-                ) {
-                    PlaylistDetailView(playlistID: id, library: self.playlistLibrary, songs: [], availableSongs: { self.allSongs },
-                                       prepareAddition: { present in
-                        self.withCollection(.playlist(id)) { present($0.songs) }
-                    })
-                }
+                PlaylistDetailView(playlistID: id, library: self.playlistLibrary, songs: [], availableSongs: { self.allSongs },
+                                   prepareAddition: { present in
+                    self.withCollection(.playlist(id)) { present($0.songs) }
+                })
             }
         case .artist, .artistSection, .searchCategory: EmptyView()
         }
@@ -626,95 +576,11 @@ private struct LocalDestination: View {
 
 struct LocalFavoritesDetail: View {
     var container: AppContainer = .shared
-    @Environment(NeteaseAccount.self) private var account
-
-    private struct LoadRequest: Equatable {
-        let revision: UUID
-        let playlistID: Int64
-    }
-
-    private var loadRequest: LoadRequest? {
-        guard account.hasRestored, let music = account.music, music.userID != nil,
-              let favorites = music.playlists.first(where: \.isFavorites) else { return nil }
-        return LoadRequest(revision: music.sessionRevision, playlistID: favorites.id)
-    }
-
-    private static let updatedRelativeFormatter: RelativeDateTimeFormatter = {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.locale = Locale(identifier: "zh-Hans")
-        formatter.dateTimeStyle = .named
-        return formatter
-    }()
-
-    /// 取本地最近一次加星与网易云喜欢歌单更新时间中较新者;两者都没有时返回 nil。
-    static func updatedCaption(local: Date?, online: Date?, now: Date = .now) -> String? {
-        guard let latest = [local, online].compactMap({ $0 }).max() else { return nil }
-        guard now.timeIntervalSince(latest) >= 3600 else { return "刚刚更新" }
-        return updatedRelativeFormatter.localizedString(for: latest, relativeTo: now) + "更新"
-    }
-
-    private func headed(_ detail: CollectionDetail) -> CollectionDetail {
-        var detail = detail
-        detail.subtitle = account.profile?.nickname ?? "我"
-        detail.caption = Self.updatedCaption(
-            local: container.songLibrary.favoriteSongs.first?.favoriteAddedAt,
-            online: account.music?.playlists.first(where: \.isFavorites)?.updateTime)
-        return detail
-    }
 
     var body: some View {
-        if let detail = container.playlistDetail("favorites").map(headed) {
-            let library = container.playlistLibrary
-            let request = loadRequest
-            let awaitingOnlineDetail = request.map { request in
-                !library.hasReceivedPlaylistDetail(for: "favorites")
-                    && account.music?.playlistErrors[request.playlistID] == nil
-                    && account.music?.error == nil
-            } ?? false
-            let awaitingDetail = detail.songs.isEmpty
-                && (!container.runtime.isInitialLibraryReady || awaitingOnlineDetail)
-            let loadError = request.flatMap { account.music?.playlistErrors[$0.playlistID] }
-                ?? (detail.songs.isEmpty ? account.music?.error : nil)
-            CollectionDetailView(
-                detail: detail,
-                awaitingDetail: awaitingDetail,
-                loadError: loadError,
-                retry: loadError.map { _ in
-                    {
-                        Task {
-                            if let request, let music = account.music, music.sessionRevision == request.revision {
-                                await library.loadOnlinePlaylist?("favorites")
-                            } else { await loadFavorites(force: true) }
-                        }
-                    }
-                },
-                hasMoreSongs: library.onlineHasMore.contains("favorites"),
-                totalSongCount: library.onlineTrackCounts["favorites"],
-                onReachedEnd: {
-                    guard let request, container.playlistLibrary.onlineHasMore.contains("favorites"),
-                          account.music?.playlistErrors[request.playlistID] == nil,
-                          account.music?.loadingPlaylists.contains(request.playlistID) == false else { return }
-                    Task { await container.playlistLibrary.loadMoreOnlinePlaylist?("favorites") }
-                },
-                onPrepareCompleteCollection: {
-                    _ = await container.playlistLibrary.prepareCompleteCollection("favorites")
-                }
-            )
-                .task(id: request) {
-                    guard request != nil else { return }
-                    await loadFavorites()
-                }
-                .refreshable { await loadFavorites(force: true) }
+        if let detail = container.playlistDetail("favorites") {
+            CollectionDetailView(detail: detail)
         }
-    }
-
-    private func loadFavorites(force: Bool = false) async {
-        guard let music = account.music else { return }
-        let revision = music.sessionRevision
-        await music.loadFavoritesPreview(force: force)
-        guard revision == music.sessionRevision, !Task.isCancelled else { return }
-        let playlistError = music.playlists.first(where: \.isFavorites).flatMap { music.playlistErrors[$0.id] }
-        if let message = playlistError ?? music.error { container.toasts.show(.error(message)) }
     }
 }
 

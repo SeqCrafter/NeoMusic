@@ -1,17 +1,24 @@
 import SwiftUI
+import UIKit
 
 struct MusicQualitySettingsPage: View {
-    @Bindable var music: NeteaseMusicStore
-    var downloads: NeteaseDownloadStore? = nil
+    @Environment(LxSourceStore.self) private var sources
     @Environment(\.songRowPlayback) private var playback
 
     var body: some View {
         Form {
-            Section("流播放音质") {
-                qualityPicker("Wi-Fi 播放", selection: $music.wifiQuality)
-                    .accessibilityIdentifier("quality.wifi")
-                qualityPicker("蜂窝网络播放", selection: $music.cellularQuality)
-                    .accessibilityIdentifier("quality.cellular")
+            Section {
+                Picker("首选音质", selection: $sources.playbackQuality) {
+                    ForEach(LxMusicQuality.allCases) { quality in
+                        Text("\(quality.title)（\(quality.detailTitle)）").tag(quality)
+                    }
+                }
+                .pickerStyle(.navigationLink)
+                .accessibilityIdentifier("quality.preferred")
+            } header: {
+                Text("流播放音质")
+            } footer: {
+                Text("播放时会按首选音质向音乐源脚本请求音乐链接；脚本不支持该音质时会自动降到可用的音质。")
             }
             if let model = playback as? NowPlayingModel {
                 @Bindable var model = model
@@ -29,9 +36,8 @@ struct MusicQualitySettingsPage: View {
                     Text(model.autoMixStatus ?? "适用于本地、已下载和在线歌曲。在线歌曲需要提前补取音频，可能使用蜂窝流量。宽松档会尝试更多组合，节拍不清晰时可能出现错拍。")
                 }
             }
-            if let downloads { DownloadQualitySection(downloads: downloads) }
             Section {
-                LabeledContent("当前音质", value: actualQuality)
+                LabeledContent("当前音质", value: Self.actualQuality(for: playback as? NowPlayingModel))
                     .accessibilityIdentifier("quality.actual")
             }
         }
@@ -40,33 +46,17 @@ struct MusicQualitySettingsPage: View {
         .accessibilityIdentifier("quality.page")
     }
 
-    private var actualQuality: String {
-        Self.actualQuality(for: playback as? NowPlayingModel)
-    }
-
     static func actualQuality(for model: NowPlayingModel?) -> String {
-        guard let model, model.hasCurrent else { return "未在播放在线歌曲" }
+        guard let model, model.hasCurrent else { return "未在播放歌曲" }
         if model.displaysDownloadedQuality() {
-            if let value = model.actualQuality {
-                let title = NeteaseMusicQuality(rawValue: value)?.title ?? value
-                return "已下载（\(title)）"
-            }
-            if let format = model.loadedAudioFileFormat {
-                return "已下载（\(format)）"
-            }
+            if let format = model.loadedAudioFileFormat { return "已下载（\(format)）" }
             return "已下载"
         }
-        guard model.current.isOnline, let value = model.actualQuality else { return "未在播放在线歌曲" }
-        return NeteaseMusicQuality(rawValue: value)?.title ?? value
-    }
-
-    private func qualityPicker(_ title: String, selection: Binding<NeteaseMusicQuality>) -> some View {
-        Picker(selection: selection) {
-            ForEach(NeteaseMusicQuality.allCases, id: \.self) { quality in
-                Text(quality.title).tag(quality)
-            }
-        } label: { Text(title) }
-        .pickerStyle(.navigationLink)
+        guard model.current.isOnline, let value = model.actualQuality else { return "未在播放歌曲" }
+        if let quality = LxMusicQuality.parse(value) {
+            return "\(quality.title)（\(quality.detailTitle)）"
+        }
+        return value
     }
 }
 
@@ -80,21 +70,6 @@ struct MusicQualityFeedback: ViewModifier {
                 LibraryToastView(toast: presentation.toast, dismiss: { toasts.dismiss(presentation) }, openRoute: { _ in })
                     .padding(presentation.toast.insets)
             }
-        }
-    }
-}
-
-private struct DownloadQualitySection: View {
-    @Bindable var downloads: NeteaseDownloadStore
-    var body: some View {
-        Section("下载") {
-            Picker(selection: $downloads.quality) {
-                ForEach(NeteaseMusicQuality.allCases, id: \.self) { Text($0.title).tag($0) }
-            } label: { Text("下载音质") }
-            .pickerStyle(.navigationLink)
-            .accessibilityIdentifier("quality.download")
-            Toggle("允许蜂窝网络下载", isOn: $downloads.allowsCellular)
-                .accessibilityIdentifier("quality.download.cellular")
         }
     }
 }

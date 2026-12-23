@@ -163,22 +163,23 @@ extension NowPlayingModel {
             resourceTask?.cancel(); resourceTask = nil; resolvingResource = false
         }
         clearNextPreparation()
-        for index in occurrences.indices where occurrences[index].song.id.hasPrefix("netease:") {
-            let id = occurrences[index].song.id
+        for index in occurrences.indices where OnlineSongIdentity.hasReservedPrefix(occurrences[index].song.id) {
+            let song = occurrences[index].song
+            let id = song.id
             if let offline = offlineSong?(id) {
-                occurrences[index].song = mergingFavorite(into: offline, from: occurrences[index].song)
+                occurrences[index].song = mergingFavorite(into: offline, from: song)
                 unavailableIDs.remove(id)
                 offlineSongIDs.insert(id)
                 continue
             }
-            if let ownerID, id.hasPrefix("netease:\(ownerID):") { continue }
+            if let ownerID, song.onlineOwnerID == ownerID { continue }
             occurrences[index].song = Self.unavailableOnlineSong(id)
             unavailableIDs.insert(id)
         }
-        if hasCurrent, unavailableIDs.contains(current.id), current.id.hasPrefix("netease:") {
+        if hasCurrent, unavailableIDs.contains(current.id), OnlineSongIdentity.hasReservedPrefix(current.id) {
             cancelPlaybackRetry()
             audio?.stop(); loadedEntry = nil; isPlaying = false; actualQuality = nil
-            if interruptedPlayback { errorMessage = "请登录原账号后重试" }
+            if interruptedPlayback { errorMessage = "该歌曲暂无可用音源" }
         }
         updateNowPlaying()
         if retryOffline { resolveCurrent(at: elapsed) }
@@ -199,8 +200,8 @@ extension NowPlayingModel {
     }
 
     static func unavailableOnlineSong(_ id: String) -> LibrarySongItem {
-        LibrarySongItem(id: id, title: "在线歌曲不可用", artist: "登录原账号后可用", album: "", albumArtist: "", trackNumber: 0,
-                        artwork: .missing, unavailabilityReason: "请登录原账号后重试")
+        LibrarySongItem(id: id, title: "在线歌曲不可用", artist: "该歌曲暂无可用音源", album: "", albumArtist: "", trackNumber: 0,
+                        artwork: .missing, unavailabilityReason: "该歌曲暂无可用音源")
     }
 
     func cancelPlaybackRetry(resetCount: Bool = true) {

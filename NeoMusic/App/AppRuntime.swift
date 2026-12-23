@@ -1,3 +1,4 @@
+import FrontAMCore
 import Observation
 import SwiftUI
 
@@ -6,105 +7,41 @@ final class AppRuntime {
     static let shared = AppRuntime()
 
     let container: AppContainer
-    let account: NeteaseAccount
-    let onlineLibrary: OnlineLibraryIntegration
-    var integration: OnlineLibraryIntegration { onlineLibrary }
-    let artists: ArtistMusicIntegration
-    let home: HomeMusicIntegration
+    let sources: LxSourceStore
+    let online: LxMusicIntegration
     let search: SearchMusicIntegration
-    let downloads: DownloadMusicIntegration
     private(set) var startupTask: Task<Void, Never>?
     private var needsForegroundRefresh = false
     private var foregroundResumeTask: Task<Void, Never>?
-    private var observingAccountSession = false
-    private var recoveringMissingArtworkFiles: Set<URL> = []
 
-    init(account: NeteaseAccount? = nil, container: AppContainer = .shared) {
-        let account = account ?? NeteaseAccount(client: NeteaseAccountClient(), credentialStore: NeteaseCredentialStore(),
-                                               avatarClient: NeteaseAvatarClient())
-        self.account = account
+    var resolvedPlaybackAccountID: String? { OnlineSongIdentity.ownerID }
+
+    init(container: AppContainer = .shared, sources: LxSourceStore = .shared) {
         self.container = container
-        onlineLibrary = OnlineLibraryIntegration(account: account, container: container)
-        home = HomeMusicIntegration(account: account, container: container)
-        artists = ArtistMusicIntegration(account: account, container: container)
-        search = SearchMusicIntegration(account: account, container: container)
-        let downloads = DownloadMusicIntegration(account: account, container: container)
-        self.downloads = downloads
-        observeAccountSessionIfNeeded()
-    }
-
-    var resolvedPlaybackAccountID: String? {
-        guard !account.isLoggingOut else { return nil }
-        if let owner = account.sessionOwnerID { return String(owner) }
-        return account.profile.map { String($0.userID) }
-    }
-
-    func syncPlaybackAccountID() {
-        let currentOwner = resolvedPlaybackAccountID
-        if container.playbackAccountID != currentOwner {
-            container.playbackAccountID = currentOwner
-        }
-        onlineLibrary.syncAccountWriter()
-    }
-
-    private func observeAccountSessionIfNeeded() {
-        guard !observingAccountSession else {
-            syncPlaybackAccountID()
-            return
-        }
-        observingAccountSession = true
-        observeAccountSession()
-    }
-
-    private func observeAccountSession() {
-        withObservationTracking {
-            _ = account.profile?.userID
-            _ = account.hasRestored
-            _ = account.isLoggingOut
-            _ = account.isAuthenticating
-            _ = account.validationState
-            _ = account.music?.userID
-        } onChange: { [weak self] in
-            Task { @MainActor in self?.observeAccountSession() }
-        }
-        syncPlaybackAccountID()
+        self.sources = sources
+        let online = LxMusicIntegration(container: container, sources: sources)
+        self.online = online
+        self.search = SearchMusicIntegration(lx: online, container: container)
     }
 
     func start() {
         guard startupTask == nil else { return }
-        observeAccountSessionIfNeeded()
         NowPlayingWidgetCoordinator.shared.attach(runtime: self)
         startupTask = Task { [self] in
             guard !Task.isCancelled else { return }
             let interval = PerformanceDiagnostics.begin("StartupRestore")
             defer { PerformanceDiagnostics.end("StartupRestore", interval) }
-            downloads.requestLogin = { [weak self] in self?.home.showsLogin = true }
-            onlineLibrary.onPublication = { [weak self] in
-                self?.downloads.scheduleMetadataPublication()
-                NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: false)
-            }
-            search.prepareNavigation = { [weak self] in self?.home.prepareNavigation($0) }
-            search.onPublication = { [weak self] in self?.downloads.scheduleMetadataPublication() }
-            var bridge = OnlineBridge()
-            downloads.connect(into: &bridge)
-            onlineLibrary.connect(into: &bridge)
-            home.connect(into: &bridge)
-            container.installOnlineBridge(bridge)
             search.connect()
-            home.connect()
-            artists.connect()
-            ArtworkImagePipeline.onMissingLocalFile = { [weak self] url in
-                self?.handleMissingLocalArtworkFile(url)
+            ArtworkImagePipeline.onMissingLocalFile = { [weak self] _ in
+                self?.online.publishOnlineSongs()
             }
-            async let lyricsReady: Void = onlineLibrary.connectLyrics()
-            async let online: Void = restoreInitialOnlineContent()
+            async let lyricsReady: Void = online.connect()
+            async let sourcesReady: Void = online.start()
             await container.runtime.restoreCachedState()
             guard !Task.isCancelled else { return }
             await lyricsReady
-            await online
-            guard !Task.isCancelled else { return }
-            await onlineLibrary.finishPendingPublication()
-            await downloads.publishMetadataAsync()
+            await sourcesReady
+            online.publishOnlineSongs()
             guard !Task.isCancelled else { return }
             completeRestoredPlayback()
             NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: true)
@@ -113,12 +50,10 @@ final class AppRuntime {
             container.runtime.completeInitialPresentation()
 
             async let scan: Void = container.runtime.refreshForInitialPresentation()
-            async let remainingOnline: Void = restoreRemainingOnlineContent()
+            async let keywords: Void = online.refreshHotKeywords()
             await scan
-            await remainingOnline
+            await keywords
             guard !Task.isCancelled else { return }
-            await onlineLibrary.finishPendingPublication()
-            await downloads.finishPendingMetadataPublication()
             NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: false)
         }
     }
@@ -127,56 +62,23 @@ final class AppRuntime {
         handler: { [weak self] id in self?.requestArtwork(for: id) },
         resolve: { [weak self] id in await self?.resolveArtworkFile(for: id) },
         queueHandler: { [weak self] id, foreground in self?.requestQueueArtwork(for: id, foreground: foreground) },
-        artistPortraits: artists.libraryPortraits,
         artworkProvider: LocalArtworkImages.provider
     )
 
     var artworkLoadAction: ArtworkLoadAction { cachedArtworkLoadAction }
 
     func requestArtwork(for id: String) {
-        if let radarTheme = RadarPlaylistArtworkStore.theme(forDeferredArtworkID: id) {
-            RadarPlaylistArtworkStore.prewarmCardFile(for: radarTheme)
-            return
-        }
-        switch DeferredArtworkKey(rawValue: id)?.domain {
-        case .music:
-            onlineLibrary.requestArtwork(for: id)
-        case .home:
-            home.requestArtwork(for: id)
-        case .artists:
-            artists.requestArtwork(for: id)
-        case .search:
-            search.requestArtwork(for: id)
-        case .libraryPlaylist, .homePlaylist, nil:
-            break
-        }
+        guard DeferredArtworkKey(rawValue: id)?.remoteURL != nil else { return }
+        online.requestArtwork(for: id)
     }
 
     func resolveArtworkFile(for id: String, cachedOnly: Bool = false) async -> URL? {
-        if let radarTheme = RadarPlaylistArtworkStore.theme(forDeferredArtworkID: id) {
-            if cachedOnly { return RadarPlaylistArtworkStore.existingCardFileURL(for: radarTheme) }
-            return await RadarPlaylistArtworkStore.ensureCardFile(for: radarTheme)
-        }
-        switch DeferredArtworkKey(rawValue: id)?.domain {
-        case .music:
-            return await onlineLibrary.cachedArtworkFile(for: id)
-        case .libraryPlaylist:
-            return await onlineLibrary.resolvePlaylistArtworkFile(for: id, cachedOnly: cachedOnly)
-        case .home, .homePlaylist:
-            return await home.resolveArtworkFile(for: id, cachedOnly: cachedOnly)
-        case .artists:
-            return await artists.cachedArtworkFile(for: id)
-        case .search:
-            return await search.cachedArtworkFile(for: id)
-        case nil:
-            return nil
-        }
+        guard DeferredArtworkKey(rawValue: id)?.remoteURL != nil else { return nil }
+        if cachedOnly { return await online.cachedOnlyArtworkFile(for: id) }
+        return await online.cachedArtworkFile(for: id)
     }
 
     func requestQueueArtwork(for id: String, foreground: Bool) -> Task<Void, Never>? {
-        if DeferredArtworkKey(rawValue: id)?.domain == .home {
-            return home.requestQueueArtwork(for: id, foreground: foreground)
-        }
         if foreground { requestArtwork(for: id) }
         return nil
     }
@@ -196,24 +98,14 @@ final class AppRuntime {
         }
         if phase == .active, needsForegroundRefresh, container.runtime.isInitialPresentationReady {
             needsForegroundRefresh = false
-            account.music?.flushPendingPlaybackReports()
             retryCurrentPlaybackArtwork()
             foregroundResumeTask?.cancel()
             foregroundResumeTask = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(450))
                 guard let self, !Task.isCancelled else { return }
-                let revalidation = Task { [weak self] in
-                    await self?.account.revalidate(refreshHome: false)
-                }
-                try? await Task.sleep(for: .milliseconds(350))
-                guard !Task.isCancelled else {
-                    revalidation.cancel()
-                    return
-                }
                 await self.container.runtime.refresh()
-                await revalidation.value
                 guard !Task.isCancelled else { return }
-                await self.onlineLibrary.restoreReferencedMetadata()
+                await self.online.refreshHotKeywords(force: true)
                 self.retryCurrentPlaybackArtwork()
             }
         }
@@ -221,24 +113,8 @@ final class AppRuntime {
 
     func completeRestoredPlayback() {
         guard startupTask?.isCancelled == false else { return }
-        let owner: String?
-        switch account.restoredPlaybackIdentity {
-        case .pending:
-            PerformanceDiagnostics.restoration("player.waitingForIdentity")
-            return
-        case .signedOut: owner = nil
-        case .signedIn(let value): owner = value
-        }
-        container.runtime.completeInitialPlaybackRestoration(ownerID: owner, songs: container.allSongs)
+        container.runtime.completeInitialPlaybackRestoration(ownerID: OnlineSongIdentity.ownerID, songs: container.allSongs)
         NowPlayingWidgetCoordinator.shared.scheduleRefresh(immediate: false)
-    }
-
-    private func restoreInitialOnlineContent() async {
-        guard !Task.isCancelled else { return }
-        async let restoredDownloads: Void = downloads.restore()
-        async let restoredAccount: Void = account.restoreCachedContent()
-        await restoredDownloads
-        await restoredAccount
     }
 
     private func prepareInitialLibraryArtwork() async {
@@ -249,19 +125,12 @@ final class AppRuntime {
             case .missing, nil: item.artwork
             }
         }
-        let identities = items.compactMap { item -> LibraryArtistIdentity? in
-            guard case .libraryArtist(let identity) = item.route else { return nil }
-            return identity
-        }
-        await LocalArtworkImages.prepareFirstShelf(covers, preparePortraits: { [artists] in
-            await artists.prepareCachedLibraryPortraits(identities)
-        }) { [self] id in
+        await LocalArtworkImages.prepareFirstShelf(covers) { [self] id in
             await resolveArtworkFile(for: id, cachedOnly: true)
         }
     }
 
     private func retryCurrentPlaybackArtwork() {
-        home.retryPlaybackArtworkIfNeeded()
         let player = container.player
         guard player.hasCurrent else { return }
         let indices = [player.currentIndex] + [player.nextPlaybackIndex].compactMap { $0 }
@@ -269,36 +138,7 @@ final class AppRuntime {
         for index in indices where player.occurrences.indices.contains(index) {
             let song = player.occurrences[index].song
             guard let id = song.artwork.loadID, seen.insert(id).inserted else { continue }
-            if DeferredArtworkKey(rawValue: id)?.domain != .home {
-                requestArtwork(for: id)
-            }
+            requestArtwork(for: id)
         }
     }
-
-    private func handleMissingLocalArtworkFile(_ url: URL) {
-        let standardized = url.standardizedFileURL
-        guard recoveringMissingArtworkFiles.insert(standardized).inserted else { return }
-        Task { @MainActor [weak self] in
-            defer { self?.recoveringMissingArtworkFiles.remove(standardized) }
-            guard let self else { return }
-            if self.home.handleMissingQueueArtworkFile(standardized) { return }
-            if self.onlineLibrary.handleMissingQueueArtworkFile(standardized) { return }
-            await self.onlineLibrary.restoreReferencedMetadata()
-        }
-    }
-
-    private func restoreRemainingOnlineContent() async {
-        async let homeCache: Void = account.restoreHomeCachedContent()
-        async let resumedDownloads: Void = account.resumeRestoredDownloads()
-        await homeCache
-        if !Task.isCancelled {
-            await onlineLibrary.restoreReferencedMetadata()
-        }
-        await resumedDownloads
-        guard !Task.isCancelled else { return }
-        await account.revalidate()
-        guard !Task.isCancelled else { return }
-        retryCurrentPlaybackArtwork()
-    }
-
 }

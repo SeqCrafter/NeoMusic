@@ -10,27 +10,19 @@ enum DebugLaunchRouter {
     }
 
     static var isPreviewLaunch: Bool {
-        onlinePreviewPage != nil
-            || accountPreviewState != nil
+        accountPreviewState != nil
     }
 
     @ViewBuilder
-    static func previewRoot(account: NeteaseAccount) -> some View {
-        if onlinePreviewPage == "quality" {
-            OnlineLibraryPreviewRoot()
-        } else if let state = accountPreviewState {
+    static func previewRoot() -> some View {
+        if let state = accountPreviewState {
             AccountPreviewRoot(state: state)
         }
     }
 
-    private static var onlinePreviewPage: String? {
-        guard let page = argument("-onlineLibraryPreview") else { return nil }
-        return page == "quality" ? page : nil
-    }
-
     private static var accountPreviewState: String? {
-        guard let state = argument("-neteaseAccountPreview") else { return nil }
-        return ["signed-out", "signed-in", "settings"].contains(state) ? state : nil
+        guard let state = argument("-accountPreview") else { return nil }
+        return ["sources", "settings"].contains(state) ? state : nil
     }
 }
 #endif

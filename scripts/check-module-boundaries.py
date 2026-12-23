@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check native dependencies, FrontAM host import boundaries and NetEase account ownership."""
+"""Check native dependencies, FrontAM host import boundaries and the LX source ownership."""
 from pathlib import Path
 import re
 import sys
@@ -9,7 +9,7 @@ COMMON_IMPORTS = {"SwiftUI", "UIKit", "AVKit", "PhotosUI", "UniformTypeIdentifie
                   "AVFoundation", "MediaPlayer", "Observation", "ImageIO", "CryptoKit"}
 PLAYER_IMPORTS = {"Nuke", "CoreImage", "CoreGraphics", "MetalKit"}
 SOURCE_EXTENSIONS = {".swift", ".metal", ".m", ".mm", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".s"}
-NETEASE_IMPORTS = {"Foundation", "Observation", "CryptoKit", "CommonCrypto", "Security"}
+ONLINE_IMPORTS = {"Foundation", "Observation", "CryptoKit", "CommonCrypto", "Security", "JavaScriptCore"}
 SWIFT_IMPORT = re.compile(r"(?:^|;)\s*(?:@\w+(?:\([^\n]*?\))?\s+)*(?:(?:public|package|internal|fileprivate|private)\s+)?"
                           r"import\s+(?:(?:typealias|struct|class|enum|protocol|let|var|func)\s+)?(\w+)",
                           re.MULTILINE)
@@ -37,7 +37,7 @@ def imported_modules(relative: Path, text: str):
 
 def check_source(relative: Path, text: str) -> list[str]:
     errors = []
-    netease = relative.is_relative_to("NeoMusic/Core/Netease")
+    online = relative.is_relative_to("NeoMusic/Core/LxMusic")
     account_ui = relative.is_relative_to("NeoMusic/Features/Account")
     app = relative.is_relative_to("NeoMusic/App")
     feature = relative.is_relative_to("NeoMusic/Features")
@@ -45,23 +45,19 @@ def check_source(relative: Path, text: str) -> list[str]:
     if relative.suffix == ".metal" and not player:
         errors.append("player shaders belong in Features/Player")
     if "Modules" in relative.parts:
-        errors.append("online source code belongs in Core/Netease")
+        errors.append("online source code belongs in Core/LxMusic")
     if feature and re.search(r"\bLocalLibrary\s*\.", text):
         errors.append("features must receive library dependencies from App assembly")
     for module in imported_modules(relative, text):
-        allowed = module in (NETEASE_IMPORTS if netease else COMMON_IMPORTS)
+        allowed = module in (ONLINE_IMPORTS if online else COMMON_IMPORTS)
         allowed |= relative == Path("NeoMusic/Core/Playback/AutoMix/AutoMixAudioAnalyzer.swift") and module == "CoreML"
         allowed |= relative == Path("NeoMusic/Core/Playback/AutoMix/BeatNetFeatureExtractor.swift") and module == "Accelerate"
         allowed |= relative == Path("NeoMusic/Core/Playback/AudioSpectrumAnalyzer.m") and module in {"Accelerate", "MediaToolbox"}
         allowed |= player and relative.suffix == ".metal" and module == "metal_stdlib"
         allowed |= player and module in PLAYER_IMPORTS
-        allowed |= account_ui and module == "WebKit"
-        allowed |= relative == Path("NeoMusic/Core/Netease/NeteaseMusicStore.swift") and module == "Network"
-        allowed |= relative == Path("NeoMusic/Core/Netease/NeteaseArtworkCache.swift") and module == "Nuke"
-        allowed |= relative in {
-            Path("NeoMusic/Core/Netease/NeteasePageCache.swift"),
-            Path("NeoMusic/Core/Library/LocalTrackSQLiteStore.swift"),
-        } and module == "SQLite3"
+        allowed |= account_ui and module in {"WebKit", "FrontAMNavigation", "FrontAMPages"}
+        allowed |= relative == Path("NeoMusic/Core/LxMusic/LxCatalogClient.swift") and module == "CryptoKit"
+        allowed |= relative == Path("NeoMusic/Core/Library/LocalTrackSQLiteStore.swift") and module == "SQLite3"
         allowed |= relative == Path("NeoMusic/Core/Playback/StreamingPlaybackDeck.swift") and module == "FFmpegAudio"
         allowed |= relative == Path("NeoMusic/Core/PerformanceDiagnostics.swift") and module in {"os", "OSLog"}
         allowed |= relative == Path("NeoMusic/Core/LocalMusic/DownloadedAudioTags.swift") and module == "AudioTagBridge"
@@ -80,21 +76,19 @@ def check_source(relative: Path, text: str) -> list[str]:
         if not allowed:
             errors.append(f"import {module} is outside this source's dependency boundary")
     type_text = re.sub(r'"[A-Za-z_][\w./-]*"', '""', text)
-    if not (netease or account_ui or app) and re.search(r"\bNetease\w*\b", type_text):
-        errors.append("NetEase types belong in Core/Netease, Features/Account or App assembly")
-    if not netease and re.search(r"\b(?:HTTPCookieStorage|SecItem\w+|CommonCrypto)\b", text):
-        errors.append("account transport and credentials belong in Core/Netease")
+    if re.search(r"\bNetease\w*\b", type_text):
+        errors.append("NetEase API types must not appear; use the LX Music source stack instead")
+    if re.search(r"music\.163\.com|interface\.music\.163\.com", text):
+        errors.append("the legacy NetEase Cloud Music API must not be called")
+    if not online and re.search(r"\b(?:HTTPCookieStorage|SecItem\w+|CommonCrypto|JavaScriptCore)\b", text):
+        errors.append("source runtime and script crypto belong in Core/LxMusic")
     release_service = relative == Path("NeoMusic/Core/AppReleaseService.swift")
-    if not (netease or release_service) and re.search(r"\b(?:URLSession|NSURLSession)\b", text):
-        errors.append("account transport and credentials belong in Core/Netease")
-    if not (netease or account_ui or release_service) and re.search(r"\b(?:URLRequest|HTTPCookie|WKWebView|WKWebsiteDataStore|WebPage)\b", text):
-        errors.append("account requests and website authentication are outside the account boundary")
-    if release_service and re.search(r"\b(?:HTTPCookie|WKWebView|WKWebsiteDataStore|WebPage)\b", text):
-        errors.append("account requests and website authentication are outside the account boundary")
-    if not (netease or account_ui) and re.search(r"(?:music\.163\.com|netease\.session)", text):
-        errors.append("NetEase endpoints and credential keys belong in the account boundary")
-    if netease and re.search(r"\b(?:LocalLibrary\w*|LocalMusic\w*|PlaylistLibrary|NowPlayingModel|ReferencePlayer\w*|PlayerState|PlayerPlaybackSource|PlayerServices)\b", text):
-        errors.append("NetEase services must not own local library or player state")
+    if not (online or release_service) and re.search(r"\b(?:URLSession|NSURLSession)\b", text):
+        errors.append("network requests belong in Core/LxMusic")
+    if not (online or release_service) and re.search(r"\b(?:URLRequest|HTTPCookie|WKWebView|WKWebsiteDataStore|WebPage)\b", text):
+        errors.append("network requests belong in Core/LxMusic")
+    if online and re.search(r"\b(?:LocalLibrary\w*|LocalMusic\w*|PlaylistLibrary|NowPlayingModel|ReferencePlayer\w*|PlayerState|PlayerPlaybackSource|PlayerServices)\b", text):
+        errors.append("online services must not own local library or player state")
     return [f"{relative}: {error}" for error in errors]
 
 
@@ -108,7 +102,7 @@ def main() -> int:
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
-    print(f"Source boundaries passed ({len(sources)} source files; NetEase account ownership checked).")
+    print(f"Source boundaries passed ({len(sources)} source files; LX source ownership checked).")
     return 0
 
 

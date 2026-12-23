@@ -1,0 +1,394 @@
+import FrontAMNavigation
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct LxSourceSettingsPage: View {
+    @Environment(LxSourceStore.self) private var sources
+    @State private var showsImport = false
+    @State private var pendingDelete: LxStoredScript?
+
+    var body: some View {
+        List {
+            Section {
+                Picker("首选音质", selection: $sources.playbackQuality) {
+                    ForEach(LxMusicQuality.allCases) { quality in
+                        Text("\(quality.title)（\(quality.detailTitle)）").tag(quality)
+                    }
+                }
+                LabeledContent("已支持的平台", value: supportedSummary)
+            } header: {
+                Text("播放音质")
+            } footer: {
+                Text("播放时按首选音质向音乐源脚本请求链接，脚本不支持时自动降低音质。")
+            }
+
+            Section {
+                if sources.scripts.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("尚未导入音乐源", systemImage: "music.note.house")
+                            .font(.headline)
+                        Text("从 LX Music（落雪音乐）导出的自定义源脚本可通过链接或粘贴代码导入，脚本头部需要包含 @name 等信息。")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Button("导入音乐源") { showsImport = true }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    .padding(.vertical, 6)
+                } else {
+                    ForEach(sources.scripts) { script in
+                        NavigationLink(value: AccountRoute.sourceDetail(script.id)) {
+                            SourceRow(script: script, status: sources.statuses[script.id] ?? .idle)
+                        }
+                        .accessibilityIdentifier("source.row.\(script.id)")
+                    }
+                    .onDelete { offsets in
+                        let ids = Set(offsets.compactMap { sources.scripts.indices.contains($0) ? sources.scripts[$0].id : nil })
+                        if ids.count == 1, let id = ids.first, let script = sources.scripts.first(where: { $0.id == id }) {
+                            pendingDelete = script
+                        } else {
+                            sources.remove(ids: ids)
+                        }
+                    }
+                    .onMove { from, to in sources.move(fromOffsets: from, toOffset: to) }
+                }
+            } header: {
+                HStack {
+                    Text("已导入的音乐源")
+                    Spacer()
+                    Button("导入", systemImage: "plus") { showsImport = true }
+                }
+            } footer: {
+                Text("列表顺序即播放时的优先级。编辑列表可拖动排序，左滑可删除。")
+            }
+
+            if !sources.updateAlerts.isEmpty {
+                Section("源更新提示") {
+                    ForEach(Array(sources.updateAlerts.enumerated()), id: \.offset) { item in
+                        let alert = item.element
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(alert.scriptName).font(.headline)
+                            Text(alert.log).font(.footnote).foregroundStyle(.secondary)
+                            HStack {
+                                if let urlText = alert.updateURL, let url = URL(string: urlText) {
+                                    Link("打开更新页面", destination: url).font(.footnote)
+                                }
+                                Spacer()
+                                Button("知道了") { sources.dismissUpdateAlert(alert) }.font(.footnote)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("音乐源")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !sources.scripts.isEmpty { EditButton() }
+        }
+        .sheet(isPresented: $showsImport) {
+            LxSourceImportSheet()
+                .environment(sources)
+        }
+        .confirmationDialog("删除音乐源？", isPresented: Binding(
+            get: { pendingDelete != nil },
+            set: { if !$0 { pendingDelete = nil } }
+        ), presenting: pendingDelete) { script in
+            Button("删除「\(script.metadata.name)」", role: .destructive) {
+                sources.remove(id: script.id)
+                pendingDelete = nil
+            }
+            Button("取消", role: .cancel) { pendingDelete = nil }
+        } message: { _ in
+            Text("删除后需要重新导入该脚本。")
+        }
+        .accessibilityIdentifier("sources.page")
+    }
+
+    private var supportedSummary: String {
+        let keys = sources.supportedSources().filter { $0 != .local }
+        if keys.isEmpty { return "未启用" }
+        return keys.map(\.title).joined(separator: "、")
+    }
+}
+
+private struct SourceRow: View {
+    let script: LxStoredScript
+    let status: LxSourceRuntimeStatus
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(script.metadata.name).font(.body).lineLimit(1)
+                    if let version = script.metadata.version, !version.isEmpty {
+                        Text("v\(version)").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Text(subtitle).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            statusBadge
+        }
+        .opacity(script.enabled ? 1 : 0.55)
+    }
+
+    private var subtitle: String {
+        let capabilities = script.capabilities
+        let names = capabilities.keys.compactMap { LxSourceKey(rawValue: $0)?.title }
+        var parts: [String] = []
+        if !names.isEmpty { parts.append(names.joined(separator: "、")) }
+        if let description = script.metadata.description, !description.isEmpty {
+            parts.append(description)
+        } else if let author = script.metadata.author, !author.isEmpty {
+            parts.append("作者 \(author)")
+        }
+        return parts.isEmpty ? "自定义音乐源" : parts.joined(separator: " · ")
+    }
+
+    @ViewBuilder private var statusBadge: some View {
+        switch status {
+        case .loading:
+            ProgressView().controlSize(.small)
+        case .ready:
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+                .accessibilityLabel("可用")
+        case .failed:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .accessibilityLabel("初始化失败")
+        case .idle:
+            if script.enabled {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: "pause.circle")
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("未启用")
+            }
+        }
+    }
+}
+
+struct LxSourceDetailPage: View {
+    let scriptID: String
+    @Environment(LxSourceStore.self) private var sources
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmsDelete = false
+    @State private var showsScript = false
+
+    private var script: LxStoredScript? {
+        sources.scripts.first(where: { $0.id == scriptID })
+    }
+
+    var body: some View {
+        Group {
+            if let script {
+                List {
+                    Section("信息") {
+                        LabeledContent("名称", value: script.metadata.name)
+                        if let version = script.metadata.version, !version.isEmpty {
+                            LabeledContent("版本", value: version)
+                        }
+                        if let author = script.metadata.author, !author.isEmpty {
+                            LabeledContent("作者", value: author)
+                        }
+                        if let homepage = script.metadata.homepage, let url = URL(string: homepage) {
+                            Link(destination: url) {
+                                LabeledContent("主页", value: homepage)
+                            }
+                        }
+                        LabeledContent("导入时间", value: script.importedAt.formatted(date: .abbreviated, time: .shortened))
+                    }
+                    Section {
+                        Toggle("启用此音乐源", isOn: Binding(
+                            get: { script.enabled },
+                            set: { sources.setEnabled(script.id, enabled: $0) }
+                        ))
+                    } header: {
+                        Text("状态")
+                    } footer: {
+                        Text(statusDescription(script))
+                    }
+                    Section("支持的平台与音质") {
+                        let capabilities = sources.currentCapabilities(for: script) ?? script.capabilities
+                        if capabilities.isEmpty {
+                            Text("等待脚本初始化以读取支持的平台…")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(LxSourceKey.allCases.filter { capabilities[$0.rawValue] != nil }) { source in
+                                if let value = capabilities[source.rawValue] {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(source.title).font(.subheadline.weight(.medium))
+                                        Text(value.qualitys.map(\.detailTitle).joined(separator: " / "))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Section {
+                        Button("查看脚本内容") { showsScript = true }
+                        Button("重新加载音乐源") { sources.reload() }
+                        Button("删除音乐源", role: .destructive) { confirmsDelete = true }
+                    }
+                }
+            } else {
+                ContentUnavailableView("音乐源已删除", systemImage: "music.note.house")
+            }
+        }
+        .navigationTitle(script?.metadata.name ?? "音乐源")
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showsScript) {
+            NavigationStack {
+                ScrollView {
+                    Text(script.flatMap { sources.scriptText(for: $0) } ?? "")
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                }
+                .navigationTitle("脚本内容")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("关闭") { showsScript = false }
+                    }
+                }
+            }
+        }
+        .confirmationDialog("删除音乐源？", isPresented: $confirmsDelete) {
+            Button("删除", role: .destructive) {
+                sources.remove(id: scriptID)
+                dismiss()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("删除后需要重新导入该脚本。")
+        }
+    }
+
+    private func statusDescription(_ script: LxStoredScript) -> String {
+        if !script.enabled { return "此音乐源暂未启用。" }
+        switch sources.statuses[script.id] ?? .idle {
+        case .idle: return "等待加载脚本…"
+        case .loading: return "正在初始化脚本…"
+        case .ready: return "脚本已就绪，可解析音乐链接。"
+        case .failed(let message): return message
+        }
+    }
+}
+
+struct LxSourceImportSheet: View {
+    enum Mode: String, CaseIterable, Identifiable {
+        case link, code
+        var id: String { rawValue }
+        var title: String { self == .link ? "链接" : "粘贴脚本" }
+    }
+
+    @Environment(LxSourceStore.self) private var sources
+    @Environment(\.dismiss) private var dismiss
+    @State private var mode = Mode.link
+    @State private var input = ""
+    @State private var isImporting = false
+    @State private var showsFileImporter = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Picker("导入方式", selection: $mode) {
+                    ForEach(Mode.allCases) { item in
+                        Text(item.title).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                if mode == .link {
+                    Section {
+                        TextField("https://example.com/lx-source.js", text: $input)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .accessibilityIdentifier("source.import.link")
+                    } footer: {
+                        Text("支持 https 链接或本机文件路径。脚本需包含 @name 等头部注释。")
+                    }
+                } else {
+                    Section {
+                        TextEditor(text: $input)
+                            .frame(minHeight: 240)
+                            .font(.system(.footnote, design: .monospaced))
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .accessibilityIdentifier("source.import.code")
+                        Button("从文件选择脚本…") { showsFileImporter = true }
+                    } footer: {
+                        Text("粘贴 LX Music 自定义源脚本的完整内容，或从「文件」选择导出的 .js 脚本。")
+                    }
+                }
+
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.red)
+                            .font(.footnote)
+                    }
+                }
+            }
+            .navigationTitle("导入音乐源")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("导入") {
+                        Task { await performImport() }
+                    }
+                    .disabled(isImporting || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .fileImporter(isPresented: $showsFileImporter,
+                          allowedContentTypes: [UTType(filenameExtension: "js") ?? .plainText, .plainText]) { result in
+                switch result {
+                case .success(let url):
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    do {
+                        input = try String(contentsOf: url, encoding: .utf8)
+                        mode = .code
+                        errorMessage = nil
+                    } catch {
+                        errorMessage = "无法读取脚本文件：\(error.localizedDescription)"
+                    }
+                case .failure(let error):
+                    errorMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func performImport() async {
+        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return }
+        isImporting = true
+        errorMessage = nil
+        defer { isImporting = false }
+        do {
+            let imported: LxStoredScript
+            switch mode {
+            case .link:
+                imported = try await sources.importScript(from: value)
+            case .code:
+                imported = try await sources.importScript(text: value)
+            }
+            AppLogger.network.notice("lx.source.imported name=\(imported.metadata.name, privacy: .public)")
+            dismiss()
+        } catch is CancellationError {
+        } catch {
+            errorMessage = (error as? LxMusicError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+}

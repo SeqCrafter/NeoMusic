@@ -272,11 +272,6 @@ final class AutoMixEnhancementsTests: XCTestCase {
     }
 
     @MainActor
-    func testNeteaseAutoMixAnalysisCacheVersionMatchesV3() {
-        XCTAssertEqual(NeteaseAutoMixFiles.analysisDirectoryName, "BeatNet-4934cc9-v3")
-    }
-
-    @MainActor
     func testAutoMixSkipsSelfRepeatAndSameSongTransitions() async throws {
         actor PlanCounter {
             var count = 0

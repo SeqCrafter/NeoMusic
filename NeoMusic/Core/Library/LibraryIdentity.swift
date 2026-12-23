@@ -1,37 +1,57 @@
 import Foundation
 
 enum OnlineSongIdentity: Equatable, Hashable, Sendable {
+    /// A single local owner stands in for the online catalog; LX songs belong to every playlist.
+    static let ownerID = "lx"
+    static let ownerNumber: Int64 = 1
+
     static func hasReservedPrefix(_ id: String) -> Bool {
-        id.hasPrefix("netease:")
+        id.hasPrefix("lx:") || id.hasPrefix("netease:")
     }
 
     static func parse(_ id: String) -> (owner: Int64, song: Int64)? {
-        guard let parsed = parseOwnerAndSong(id), let owner = Int64(parsed.ownerID) else { return nil }
-        return (owner, parsed.songID)
+        if let parts = parseSourceAndSongID(id) {
+            return (ownerNumber, stableSongID(source: parts.source, songmid: parts.songmid))
+        }
+        guard let parts = legacyFields(id), let song = Int64(parts.song) else { return nil }
+        return (Int64(parts.owner) ?? ownerNumber, song)
     }
 
     static func parseOwnerAndSong(_ id: String) -> (ownerID: String, songID: Int64)? {
-        guard let parts = fields(id), let song = Int64(parts.song) else { return nil }
+        if let parts = parseSourceAndSongID(id) {
+            return (ownerID, stableSongID(source: parts.source, songmid: parts.songmid))
+        }
+        guard let parts = legacyFields(id), let song = Int64(parts.song) else { return nil }
         return (String(parts.owner), song)
     }
 
     static func snapshotOwnerID(_ id: String) -> String? {
-        fields(id, omittingEmptySubsequences: true).map { String($0.owner) }
+        if parseSourceAndSongID(id) != nil { return ownerID }
+        return legacyFields(id).map { String($0.owner) }
     }
 
-    private static func fields(_ id: String, omittingEmptySubsequences: Bool = false) -> (owner: Substring, song: Substring)? {
+    /// Parses an LX song ID (`lx:<source>:<songmid>`) back to its source and platform song id.
+    static func parseSourceAndSongID(_ id: String) -> (source: String, songmid: String)? {
+        guard id.hasPrefix("lx:") else { return nil }
+        let rest = id.dropFirst(3)
+        guard let colon = rest.firstIndex(of: ":"), colon > rest.startIndex else { return nil }
+        let source = String(rest[..<colon])
+        let songmid = String(rest[rest.index(after: colon)...])
+        guard !source.isEmpty, !songmid.isEmpty else { return nil }
+        return (source, songmid)
+    }
+
+    private static func legacyFields(_ id: String) -> (owner: Substring, song: Substring)? {
         guard id.hasPrefix("netease:") else { return nil }
         let afterPrefix = id.index(id.startIndex, offsetBy: 8)
-        if !omittingEmptySubsequences {
-            guard let secondColon = id[afterPrefix...].firstIndex(of: ":"),
-                  secondColon > afterPrefix else { return nil }
-            let songStart = id.index(after: secondColon)
-            guard !id[songStart...].contains(":") else { return nil }
-            return (id[afterPrefix..<secondColon], id[songStart...])
-        }
-        let parts = id.split(separator: ":", omittingEmptySubsequences: true)
-        guard parts.count == 3, parts[0] == "netease", !parts[1].isEmpty else { return nil }
-        return (parts[1], parts[2])
+        guard let secondColon = id[afterPrefix...].firstIndex(of: ":"), secondColon > afterPrefix else { return nil }
+        let songStart = id.index(after: secondColon)
+        guard !id[songStart...].contains(":") else { return nil }
+        return (id[afterPrefix..<secondColon], id[songStart...])
+    }
+
+    static func format(source: String, songmid: String) -> String {
+        "lx:\(source):\(songmid)"
     }
 
     static func format(owner: Int64, song: Int64) -> String {
@@ -45,6 +65,15 @@ enum OnlineSongIdentity: Equatable, Hashable, Sendable {
     static func format(ownerID: String?, guestPrefix: String, song: Int64) -> String {
         if let ownerID { return "netease:\(ownerID):\(song)" }
         return "\(guestPrefix):\(song)"
+    }
+
+    static func stableSongID(source: String, songmid: String) -> Int64 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in (source + "\u{1F}" + songmid).utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x0000_0100_0000_01B3
+        }
+        return Int64(hash & 0x7FFF_FFFF_FFFF_FFFF)
     }
 }
 

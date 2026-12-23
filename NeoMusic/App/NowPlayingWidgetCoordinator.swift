@@ -106,38 +106,10 @@ final class NowPlayingWidgetCoordinator {
         runtime.container.player.onWidgetStateChange = { [weak self] in
             self?.scheduleRefresh(immediate: false)
         }
-        runtime.home.onWidgetContentChange = { [weak self] in
+        runtime.online.onPublication = { [weak self] in
             self?.scheduleRefresh(immediate: false)
         }
-        observeAccountSession()
         scheduleRefresh(immediate: false)
-    }
-
-    private func observeAccountSession() {
-        guard let runtime else { return }
-        let account = runtime.account
-        withObservationTracking {
-            _ = account.profile?.userID
-            _ = account.hasRestored
-            _ = account.isLoggingOut
-            _ = account.validationState
-            _ = account.music?.userID
-        } onChange: { [weak self] in
-            Task { @MainActor in self?.observeAccountSession() }
-        }
-        let nextOwner = runtime.resolvedPlaybackAccountID
-        let loggedOut = observedAccountOwnerID != nil && nextOwner == nil
-        observedAccountOwnerID = nextOwner
-        if loggedOut {
-            handleAccountLoggedOut()
-        }
-    }
-
-    func handleAccountLoggedOut() {
-        for task in artworkFetchTasks.values { task.cancel() }
-        artworkFetchTasks.removeAll()
-        forceNextCommit = true
-        scheduleRefresh(immediate: true)
     }
 
     func waitForPendingPublish() async {
@@ -275,12 +247,6 @@ final class NowPlayingWidgetCoordinator {
         activeOwner: String?
     ) -> (kind: NowPlayingWidgetSourceKind, song: LibrarySongItem)? {
         let player = runtime.container.player
-        if activeOwner != nil,
-           let first = runtime.home.cachedDailySongsForWidget.first(where: {
-               isEligibleForWidget($0, activeOwner: activeOwner, player: player)
-           }) {
-            return (.dailyFallback, first)
-        }
         if let first = runtime.container.favorites.first(where: {
             isEligibleForWidget($0, activeOwner: activeOwner, player: player)
         }) {
@@ -355,8 +321,8 @@ final class NowPlayingWidgetCoordinator {
     private static func relocatedCacheFile(for staleURL: URL) -> URL? {
         let name = staleURL.lastPathComponent
         guard !name.isEmpty, name != ".", name != ".." else { return nil }
-        if staleURL.path.contains("/NeteaseArtwork/") {
-            let candidate = AppStoragePaths.neteaseArtworkCache.appending(path: name, directoryHint: .notDirectory)
+        if staleURL.path.contains("/LxArtwork/") {
+            let candidate = AppStoragePaths.lxArtworkCache.appending(path: name, directoryHint: .notDirectory)
             if FileManager.default.fileExists(atPath: candidate.path) { return candidate }
         }
         return nil

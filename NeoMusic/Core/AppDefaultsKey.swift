@@ -13,17 +13,9 @@ enum AppDefaultsKey {
     static let libraryArtistPreferences = "libraryArtistPreferences.v1"
     static let appTabOrder = "appTabOrder.v1"
     static let appTabHidden = "appTabHidden.v1"
-    static let neteaseWiFiQuality = "netease.quality.wifi"
-    static let neteaseCellularQuality = "netease.quality.cellular"
-    static let neteaseDownloadQuality = "netease.download.quality"
-    static let neteaseDownloadCellular = "netease.download.cellular"
-    static let neteaseDeviceID = "netease.device.id.v1"
-    static let onlineAudioCacheLimitMB = "playback.onlineCache.limitMB"
-    static let onlineAudioCacheCellular = "playback.onlineCache.cellular"
+    static let lxPlaybackQuality = "lx.playback.quality"
+    static let lxFavoriteSongs = "lx.favorite.songs"
+    static let lxSearchHistory = "lx.search.history"
     static let immersiveModeEnabled = "appearance.immersiveModeEnabled"
     static let cachedDeveloperMessage = "account.developerMessage.cache.v1"
-
-    static func onlineSearchHistory(owner: String) -> String {
-        "search.history.\(owner).online"
-    }
 }

@@ -23,11 +23,9 @@ struct LibraryAppTabs<Library: View>: View {
     var sectionNavigation: ((AppTab) -> LibraryDetailNavigation)? = nil
     var playlistTabs: [AppTabPlaylist] = []
     var onSidebarVisibilityChange: ((Bool) -> Void)? = nil
-    @Environment(NeteaseAccount.self) private var account
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.songPlaybackIndicatorsActive) private var songPlaybackIndicatorsActive
     @State private var fallbackNavigations = AppTabNavigationRegistry(initialTabs: [])
-    @State private var emptyHome = HomeContentModel()
 
     private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
 
@@ -51,7 +49,6 @@ struct LibraryAppTabs<Library: View>: View {
                     sidebarBottomView: isPad ? { environment in
                         AnyView(
                             SidebarAccountFooter()
-                                .environment(environment[NeteaseAccount.self] ?? account)
                                 .environment(environment[PlaylistLibrary.self])
                                 .environment(\.songRowPlayback, environment.songRowPlayback)
                                 .environment(\.libraryToastCenter, environment.libraryToastCenter)
@@ -109,7 +106,7 @@ struct LibraryAppTabs<Library: View>: View {
             case .home:
                 let bridge = homeNavigation ?? sectionNavigation?(.home) ?? fallbackNavigations.navigation(for: .home)
                 bridge.configure(environment: environment, destination: homeDestination ?? destination)
-                let root = homeContent ?? AnyView(HomeFeedView(model: emptyHome))
+                let root = homeContent ?? AnyView(EmptyView())
                 return tab(id, image: UIImage(named: "HomeTabIcon"), navigation: bridge) {
                     bridge.makeNavigationController(root: root, rootTitle: id.title)
                 }

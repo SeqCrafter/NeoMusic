@@ -18,21 +18,15 @@ extension FrontAMNavigationStack where Route == LibraryRoute, Preview == Library
                 if page.route?.isArtist == true {
                     page.view.backgroundColor = .black
                 } else if let preview, preview.route == page.route,
-                          preview.matches(owner: environment[NeteaseAccount.self]?.profile.map { String($0.userID) }) {
+                          preview.matches(owner: nil) {
                     if let backdrop = preview.albumBackdrop
                         ?? environment.artworkLoadAction.provider.cachedBackdrop(for: preview.artwork) {
                         page.chrome.setAlbumBackdrop(backdrop)
-                    } else if case .playlist = preview.route,
-                              let radar = RadarPlaylistTheme.match(title: preview.title, creator: preview.subtitle ?? "") {
-                        page.chrome.setAlbumBackdrop(radar.detailBackdrop)
-                    } else if case .downloadedPlaylist = preview.route,
-                              let radar = RadarPlaylistTheme.match(title: preview.title, creator: preview.subtitle ?? "") {
-                        page.chrome.setAlbumBackdrop(radar.detailBackdrop)
                     }
                 }
             },
             decoratePage: { content, environment, navigation, page, preview in
-                AnyView(LibraryNavigationPreviewScope(content: content, preview: preview, account: environment[NeteaseAccount.self])
+                AnyView(LibraryNavigationPreviewScope(content: content, preview: preview)
                     .modifier(LibraryHostedPageEnvironment(
                         sourceEnvironment: environment,
                         destination: navigation.destination,
@@ -111,10 +105,9 @@ private struct LibraryRootAccountToolbar: ViewModifier {
 private struct LibraryNavigationPreviewScope: View {
     let content: AnyView
     let preview: LibraryNavigationPreview?
-    let account: NeteaseAccount?
     var body: some View {
         content.environment(\.libraryNavigationPreview,
-            preview?.matches(owner: account?.profile.map { String($0.userID) }) == true ? preview?.retainingResolvedArtwork : nil)
+            preview?.matches(owner: nil) == true ? preview?.retainingResolvedArtwork : nil)
     }
 }
 
@@ -136,8 +129,9 @@ private struct LibraryHostedPageEnvironment: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .environment(sourceEnvironment[NeteaseAccount.self])
             .environment(sourceEnvironment[PlaylistLibrary.self])
+            .environment(sourceEnvironment[LxSourceStore.self])
+            .environment(sourceEnvironment[LxMusicIntegration.self])
             .environment(\.collectionMenuActions, sourceEnvironment.collectionMenuActions)
             .environment(\.songMenuActions, sourceEnvironment.songMenuActions)
             .environment(\.songRowPlayback, sourceEnvironment.songRowPlayback)
@@ -149,7 +143,7 @@ private struct LibraryHostedPageEnvironment: ViewModifier {
             .environment(\.artworkLoadAction, sourceEnvironment.artworkLoadAction)
             .environment(\.frontAMPageToolbarAccessory, .init { AccountButton() })
             .environment(\.frontAMSidebarVisible, sourceEnvironment.frontAMSidebarVisible)
-            .environment(\.frontAMLinkedPlaylistProvider, "网易云")
+            .environment(\.frontAMLinkedPlaylistProvider, "落雪音乐")
             .environment(\.frontAMPlaylistEditorInitialText, sourceEnvironment.frontAMPlaylistEditorInitialText)
             .environment(\.frontAMViewEvent, .init { event, page in
                 #if DEBUG
