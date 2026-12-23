@@ -10,31 +10,20 @@ struct LxSourceSettingsPage: View {
     var body: some View {
         List {
             Section {
-                Picker("首选音质", selection: $sources.playbackQuality) {
-                    ForEach(LxMusicQuality.allCases) { quality in
-                        Text("\(quality.title)（\(quality.detailTitle)）").tag(quality)
-                    }
+                Button { showsImport = true } label: {
+                    Label("添加音乐源", systemImage: "plus")
                 }
-                LabeledContent("已支持的平台", value: supportedSummary)
-            } header: {
-                Text("播放音质")
+                if !sources.scripts.isEmpty {
+                    LabeledContent("可搜索的平台", value: supportedSummary)
+                }
             } footer: {
-                Text("播放时按首选音质向音乐源脚本请求链接，脚本不支持时自动降低音质。")
+                if sources.scripts.isEmpty {
+                    Text("从链接、文件或剪贴板导入你信任的 LX Music 脚本。")
+                }
             }
 
-            Section {
-                if sources.scripts.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Label("尚未导入音乐源", systemImage: "music.note.house")
-                            .font(.headline)
-                        Text("从 LX Music（落雪音乐）导出的自定义源脚本可通过链接或粘贴代码导入，脚本头部需要包含 @name 等信息。")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Button("导入音乐源") { showsImport = true }
-                            .buttonStyle(.borderedProminent)
-                    }
-                    .padding(.vertical, 6)
-                } else {
+            if !sources.scripts.isEmpty {
+                Section {
                     ForEach(sources.scripts) { script in
                         NavigationLink(value: AccountRoute.sourceDetail(script.id)) {
                             SourceRow(script: script, status: sources.statuses[script.id] ?? .idle)
@@ -50,15 +39,11 @@ struct LxSourceSettingsPage: View {
                         }
                     }
                     .onMove { from, to in sources.move(fromOffsets: from, toOffset: to) }
-                }
-            } header: {
-                HStack {
+                } header: {
                     Text("已导入的音乐源")
-                    Spacer()
-                    Button("导入", systemImage: "plus") { showsImport = true }
+                } footer: {
+                    Text("按列表顺序尝试播放。轻点编辑可调整优先级。")
                 }
-            } footer: {
-                Text("列表顺序即播放时的优先级。编辑列表可拖动排序，左滑可删除。")
             }
 
             if !sources.updateAlerts.isEmpty {
@@ -106,8 +91,8 @@ struct LxSourceSettingsPage: View {
     }
 
     private var supportedSummary: String {
-        let keys = sources.supportedSources().filter { $0 != .local }
-        if keys.isEmpty { return "未启用" }
+        let keys = LxSourceKey.catalogSources.filter { sources.hasScript(for: $0) }
+        if keys.isEmpty { return "暂无" }
         return keys.map(\.title).joined(separator: "、")
     }
 }
@@ -135,7 +120,7 @@ private struct SourceRow: View {
 
     private var subtitle: String {
         let capabilities = script.capabilities
-        let names = capabilities.keys.compactMap { LxSourceKey(rawValue: $0)?.title }
+        let names = LxSourceKey.allCases.filter { capabilities[$0.rawValue] != nil }.map(\.title)
         var parts: [String] = []
         if !names.isEmpty { parts.append(names.joined(separator: "、")) }
         if let description = script.metadata.description, !description.isEmpty {
@@ -219,7 +204,7 @@ struct LxSourceDetailPage: View {
                             ForEach(LxSourceKey.allCases.filter { capabilities[$0.rawValue] != nil }) { source in
                                 if let value = capabilities[source.rawValue] {
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text(source.title).font(.subheadline.weight(.medium))
+                                        Text(source == .wy ? "网易云音乐（无内置搜索）" : source.title).font(.subheadline.weight(.medium))
                                         Text(value.qualitys.map(\.detailTitle).joined(separator: " / "))
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
@@ -282,9 +267,9 @@ struct LxSourceDetailPage: View {
 
 struct LxSourceImportSheet: View {
     enum Mode: String, CaseIterable, Identifiable {
-        case link, code
+        case link, file, code
         var id: String { rawValue }
-        var title: String { self == .link ? "链接" : "粘贴脚本" }
+        var title: String { self == .link ? "链接" : (self == .file ? "文件" : "粘贴脚本") }
     }
 
     @Environment(LxSourceStore.self) private var sources
@@ -304,6 +289,12 @@ struct LxSourceImportSheet: View {
                     }
                 }
                 .pickerStyle(.segmented)
+                .disabled(isImporting)
+                .onChange(of: mode) { _, newMode in
+                    input = ""
+                    errorMessage = nil
+                    if newMode == .file { showsFileImporter = true }
+                }
 
                 if mode == .link {
                     Section {
@@ -313,7 +304,14 @@ struct LxSourceImportSheet: View {
                             .keyboardType(.URL)
                             .accessibilityIdentifier("source.import.link")
                     } footer: {
-                        Text("支持 https 链接或本机文件路径。脚本需包含 @name 等头部注释。")
+                        Text("请输入可信来源的脚本链接。")
+                    }
+                } else if mode == .file {
+                    Section {
+                        Button("选择脚本文件…") { showsFileImporter = true }
+                        if !input.isEmpty {
+                            Text(LxScriptMetadata.parse(from: input)?.name ?? "无法识别脚本")
+                        }
                     }
                 } else {
                     Section {
@@ -323,9 +321,8 @@ struct LxSourceImportSheet: View {
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
                             .accessibilityIdentifier("source.import.code")
-                        Button("从文件选择脚本…") { showsFileImporter = true }
                     } footer: {
-                        Text("粘贴 LX Music 自定义源脚本的完整内容，或从「文件」选择导出的 .js 脚本。")
+                        Text("粘贴 LX Music 自定义源脚本的完整内容。")
                     }
                 }
 
@@ -358,7 +355,6 @@ struct LxSourceImportSheet: View {
                     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                     do {
                         input = try String(contentsOf: url, encoding: .utf8)
-                        mode = .code
                         errorMessage = nil
                     } catch {
                         errorMessage = "无法读取脚本文件：\(error.localizedDescription)"
@@ -381,7 +377,7 @@ struct LxSourceImportSheet: View {
             switch mode {
             case .link:
                 imported = try await sources.importScript(from: value)
-            case .code:
+            case .file, .code:
                 imported = try await sources.importScript(text: value)
             }
             AppLogger.network.notice("lx.source.imported name=\(imported.metadata.name, privacy: .public)")

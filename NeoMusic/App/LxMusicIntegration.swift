@@ -126,7 +126,8 @@ final class LxMusicIntegration {
         let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !keyword.isEmpty else { return SearchOutcome(songs: [], hasMore: false) }
         let scriptSources = LxSourceKey.catalogSources.filter { sources.hasScript(for: $0) }
-        let targets = scriptSources.isEmpty ? LxSourceKey.catalogSources : scriptSources
+        let targets = sources.hasEnabledScripts ? scriptSources : LxSourceKey.catalogSources
+        guard !targets.isEmpty else { throw LxMusicError.unavailable("启用的音乐源暂不支持内置搜索") }
         var songs: [LxMusicSong] = []
         var hasMore = false
         var firstError: Error?
@@ -248,7 +249,7 @@ final class LxMusicIntegration {
         isLoadingHotKeywords = true
         hotKeywordError = nil
         let scriptSources = LxSourceKey.catalogSources.filter { sources.hasScript(for: $0) }
-        let targets = scriptSources.isEmpty ? LxSourceKey.catalogSources : scriptSources
+        let targets = sources.hasEnabledScripts ? scriptSources : LxSourceKey.catalogSources
         let catalog = self.catalog
         let plan: Task<([String], String?), Never> = Task {
             var words: [String] = []

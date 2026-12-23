@@ -7,11 +7,14 @@ extension LxMusicSong {
                      artworkURL: URL?, qualities: [LxMusicQuality],
                      extras: [String: LxJSON] = [:]) -> LxMusicSong {
         let sorted = qualities.isEmpty ? [LxMusicQuality.k128] : Array(Set(qualities)).sorted { $0.rank > $1.rank }
-        let typeEntries: LxJSON = .array(sorted.map { quality in
-            .object(["type": .string(quality.rawValue), "size": .string("")])
-        })
         var typeDictionary: [String: LxJSON] = [:]
-        for quality in sorted { typeDictionary[quality.rawValue] = .object(["size": .string("")]) }
+        let typeEntries: LxJSON = .array(sorted.map { quality in
+            var fields: [String: LxJSON] = ["size": .string("")]
+            if let hash = extras["typeHashes"]?[quality.rawValue] { fields["hash"] = hash }
+            typeDictionary[quality.rawValue] = .object(fields)
+            fields["type"] = .string(quality.rawValue)
+            return .object(fields)
+        })
         var info: [String: LxJSON] = [
             "name": .string(name),
             "singer": .string(singer),

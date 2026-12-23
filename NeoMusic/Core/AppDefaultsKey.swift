@@ -14,6 +14,7 @@ enum AppDefaultsKey {
     static let appTabOrder = "appTabOrder.v1"
     static let appTabHidden = "appTabHidden.v1"
     static let lxPlaybackQuality = "lx.playback.quality"
+    static let lxCellularQuality = "lx.playback.cellularQuality"
     static let lxFavoriteSongs = "lx.favorite.songs"
     static let lxSearchHistory = "lx.search.history"
     static let immersiveModeEnabled = "appearance.immersiveModeEnabled"

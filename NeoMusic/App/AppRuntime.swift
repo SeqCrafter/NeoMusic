@@ -1,4 +1,5 @@
 import FrontAMCore
+import Network
 import Observation
 import SwiftUI
 
@@ -11,6 +12,7 @@ final class AppRuntime {
     let online: LxMusicIntegration
     let search: SearchMusicIntegration
     private(set) var startupTask: Task<Void, Never>?
+    private let monitor = NWPathMonitor()
     private var needsForegroundRefresh = false
     private var foregroundResumeTask: Task<Void, Never>?
 
@@ -26,6 +28,11 @@ final class AppRuntime {
 
     func start() {
         guard startupTask == nil else { return }
+        monitor.pathUpdateHandler = { [weak sources] path in
+            let cellular = path.usesInterfaceType(.cellular)
+            Task { @MainActor in sources?.usesCellular = cellular }
+        }
+        monitor.start(queue: .main)
         NowPlayingWidgetCoordinator.shared.attach(runtime: self)
         startupTask = Task { [self] in
             guard !Task.isCancelled else { return }

@@ -71,6 +71,7 @@ def check_source(relative: Path, text: str) -> list[str]:
             Path("NeoMusic/Core/Library/LibrarySongSource.swift"),
         } and module == "FrontAMCore"
         allowed |= relative == Path("NeoMusic/Core/Library/LibrarySongSource.swift") and module == "FrontAMPages"
+        allowed |= relative == Path("NeoMusic/App/AppRuntime.swift") and module == "Network"
         allowed |= relative == Path("NeoMusic/App/NowPlayingWidgetCoordinator.swift") and module == "WidgetKit"
         allowed |= relative == Path("NeoMusic/App/RadarPlaylistArtwork.swift") and module == "Synchronization"
         if not allowed:

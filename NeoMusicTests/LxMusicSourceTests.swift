@@ -88,6 +88,23 @@ final class LxMusicSourceTests: XCTestCase {
         XCTAssertEqual(LxMusicQuality.fallbacks(for: .flac), [.flac, .k320, .k128])
     }
 
+    func testKugouQualityHashes() {
+        let song = LxMusicSong.make(source: .kg, songmid: "42", name: "Song", singer: "Artist",
+                                    albumName: "", albumId: nil, duration: 1, artworkURL: nil,
+                                    qualities: [.k128, .flac],
+                                    extras: ["typeHashes": .object(["128k": .string("low"), "flac": .string("high")])])
+        XCTAssertEqual(song.musicInfo["_types"]?["128k"]?["hash"]?.stringValue, "low")
+        XCTAssertEqual(song.musicInfo["types"]?.array?.first?["hash"]?.stringValue, "high")
+    }
+
+    func testDelayedInitialization() async throws {
+        let metadata = try XCTUnwrap(LxScriptMetadata.parse(from: sampleScript))
+        let runtime = LxScriptRuntime(scriptID: "delayed", metadata: metadata)
+        defer { runtime.close() }
+        let capabilities = try await runtime.start(script: "setTimeout(() => {\n" + sampleScript + "\n}, 10)")
+        XCTAssertEqual(capabilities["kw"]?.actions, ["musicUrl"])
+    }
+
     func testOnlineSongIdentitySupportsLXAndLegacyIDs() throws {
         let lx = OnlineSongIdentity.format(source: "tx", songmid: "0039MnYb0qxYhV")
         let parts = try XCTUnwrap(OnlineSongIdentity.parseSourceAndSongID(lx))
@@ -148,12 +165,21 @@ final class LxMusicSourceTests: XCTestCase {
         let resolved = try await store.musicURL(for: song)
         XCTAssertEqual(resolved.quality, .k128)
         XCTAssertEqual(resolved.url.absoluteString, "https://example.com/99/900150983cd24fb0d6963f7d28e17f72.mp3")
+        var highOnly = song
+        highOnly.qualities = [.flac]
+        do {
+            _ = try await store.musicURL(for: highOnly, quality: .k128)
+            XCTFail("Must not exceed the requested quality")
+        } catch LxMusicError.unavailable(_) {}
+        store.cellularQuality = .k320
         let lyric = await store.scriptLyrics(for: song)
         XCTAssertNil(lyric, "kw capabilities only declare musicUrl")
 
         let restored = LxSourceStore(indexURL: root.appending(path: "sources.json"),
                                      scriptDirectory: root.appending(path: "Scripts"), defaults: defaults)
         XCTAssertEqual(restored.scripts.count, 1)
+        XCTAssertEqual(restored.cellularQuality, .k320)
+        XCTAssertEqual(restored.playbackQuality, .flac)
         await restored.prepare()
         XCTAssertNotNil(restored.statuses[script.id]?.capabilities?["kw"])
 
@@ -185,5 +211,17 @@ final class LxMusicSourceTests: XCTestCase {
             XCTAssertEqual(error, .invalidScript)
         }
         XCTAssertTrue(store.scripts.isEmpty)
+        do {
+            let invalid = """
+            /**
+             * @name Empty
+             */
+            lx.send(lx.EVENT_NAMES.inited, {sources:{}})
+            """
+            _ = try await store.importScript(text: invalid)
+            XCTFail("Initialization with no sources must fail")
+        } catch LxMusicError.sourceInitFailed(_) {}
+        let saved = try XCTUnwrap(store.scripts.first)
+        XCTAssertNotNil(store.statuses[saved.id]?.errorMessage)
     }
 }

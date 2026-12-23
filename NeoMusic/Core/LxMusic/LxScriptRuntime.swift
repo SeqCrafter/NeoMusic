@@ -50,6 +50,7 @@ final class LxScriptRuntime: @unchecked Sendable {
     private let onLog: @Sendable (String) -> Void
 
     private var context: JSContext?
+    private var startup: CheckedContinuation<[String: LxSourceCapabilities], Error>?
     private var initResult: Result<[String: LxSourceCapabilities], Error>?
     private var pending: [String: PendingRequest] = [:]
     private var httpTasks: [String: Task<Void, Never>] = [:]
@@ -67,14 +68,34 @@ final class LxScriptRuntime: @unchecked Sendable {
         self.onLog = onLog
     }
 
-    deinit { close() }
+    deinit {
+        for task in httpTasks.values { task.cancel() }
+        for timer in timerTasks.values { timer.cancel() }
+    }
+
+    private func finishStartup(_ result: Result<[String: LxSourceCapabilities], Error>) {
+        let waiter = startup
+        startup = nil
+        waiter?.resume(with: result)
+    }
 
     func start(script: String) async throws -> [String: LxSourceCapabilities] {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
+                guard self.context == nil else {
+                    continuation.resume(throwing: LxMusicError.sourceInitFailed("脚本已启动"))
+                    return
+                }
                 do {
-                    let capabilities = try self.startOnQueue(script: script)
-                    continuation.resume(returning: capabilities)
+                    try self.startOnQueue(script: script)
+                    self.startup = continuation
+                    if let result = self.initResult {
+                        self.finishStartup(result)
+                    } else {
+                        self.queue.asyncAfter(deadline: .now() + 15) { [weak self] in
+                            self?.finishStartup(.failure(LxMusicError.sourceInitFailed("等待脚本初始化超时")))
+                        }
+                    }
                 } catch {
                     continuation.resume(throwing: error)
                 }
@@ -122,6 +143,7 @@ final class LxScriptRuntime: @unchecked Sendable {
     func close() {
         queue.async { [self] in
             isClosed = true
+            finishStartup(.failure(LxMusicError.cancelled))
             for pending in pending.values {
                 pending.continuation.resume(throwing: LxMusicError.cancelled)
             }
@@ -139,7 +161,7 @@ final class LxScriptRuntime: @unchecked Sendable {
 
     // MARK: - Script lifecycle (queue confined)
 
-    private func startOnQueue(script: String) throws -> [String: LxSourceCapabilities] {
+    private func startOnQueue(script: String) throws {
         guard !isClosed else { throw LxMusicError.cancelled }
         guard let context = JSContext() else {
             throw LxMusicError.sourceInitFailed("无法创建 JavaScript 运行环境")
@@ -170,13 +192,13 @@ final class LxScriptRuntime: @unchecked Sendable {
             context.exception = nil
             throw LxMusicError.sourceInitFailed(exception.toString() ?? "脚本执行失败")
         }
-        guard let result = initResult else {
-            throw LxMusicError.sourceInitFailed("脚本没有发送 inited 事件")
-        }
-        return try result.get()
     }
 
     private func handleInited(json: String) {
+        guard initResult == nil else { return }
+        defer {
+            if let result = initResult { finishStartup(result) }
+        }
         guard let value = LxJSON.parse(json) else {
             initResult = .failure(LxMusicError.sourceInitFailed("inited 数据格式错误"))
             return
@@ -194,11 +216,8 @@ final class LxScriptRuntime: @unchecked Sendable {
                     : actions.filter { $0 == LxSourceCapabilities.musicURL }
                 let qualitys = (sourceValue["qualitys"]?.array ?? [])
                     .compactMap { LxMusicQuality.parse($0.stringValue) }
-                let resolvedQualities: [LxMusicQuality] = sourceKey == .local ? qualitys : (qualitys.isEmpty ? [.k128] : qualitys)
-                capabilities[key] = LxSourceCapabilities(
-                    actions: allowedActions.isEmpty && sourceKey != .local ? [LxSourceCapabilities.musicURL] : allowedActions,
-                    qualitys: resolvedQualities
-                )
+                guard !allowedActions.isEmpty, sourceKey == .local || !qualitys.isEmpty else { continue }
+                capabilities[key] = LxSourceCapabilities(actions: allowedActions, qualitys: qualitys)
             }
         }
         guard !capabilities.isEmpty else {
@@ -422,9 +441,18 @@ final class LxScriptRuntime: @unchecked Sendable {
             if let form = raw["form"]?.dictionary {
                 if !hasContentType { headers["Content-Type"] = "application/x-www-form-urlencoded" }
                 body = Data(Self.encodeForm(form).utf8)
-            } else if let formData = raw["formData"] {
-                if !hasContentType { headers["Content-Type"] = "multipart/form-data" }
-                body = Data((formData.jsonString() ?? "").utf8)
+            } else if let formData = raw["formData"]?.dictionary {
+                let boundary = "NeoMusic-\(UUID().uuidString)"
+                headers = headers.filter { $0.key.lowercased() != "content-type" }
+                headers["Content-Type"] = "multipart/form-data; boundary=\(boundary)"
+                var parts = ""
+                for key in formData.keys.sorted() {
+                    guard !key.contains(where: { $0.isNewline || $0 == "\"" || $0 == "\\" }),
+                          let field = formData[key] else { throw LxMusicError.invalidScript }
+                    parts += "--\(boundary)\r\nContent-Disposition: form-data; name=\"\(key)\"\r\n\r\n"
+                    parts += (field.stringValue ?? field.jsonString() ?? "") + "\r\n"
+                }
+                body = Data((parts + "--\(boundary)--\r\n").utf8)
             } else if let value = raw["body"] {
                 if !hasContentType { headers["Content-Type"] = "application/json" }
                 if case .string(let text) = value {
