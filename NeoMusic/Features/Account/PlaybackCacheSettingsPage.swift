@@ -33,7 +33,7 @@ struct PlaybackStorageSettingsPage: View {
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("cache.page")
         .task(id: reloadID) {
-            artworkBytes = await Self.directorySize(AppStoragePaths.lxArtworkCache)
+            artworkBytes = await LxArtworkCache.shared.storageBytes()
         }
         .alert("清除封面缓存？", isPresented: $confirmsClear) {
             Button("清除", role: .destructive) {
@@ -53,19 +53,5 @@ struct PlaybackStorageSettingsPage: View {
 
     private func formatted(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-    }
-
-    private static func directorySize(_ url: URL) async -> Int64 {
-        await Task.detached(priority: .utility) {
-            guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey],
-                                                                  options: [.skipsHiddenFiles]) else { return 0 }
-            var total: Int64 = 0
-            for case let file as URL in enumerator {
-                if let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                    total += Int64(size)
-                }
-            }
-            return total
-        }.value
     }
 }

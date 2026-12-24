@@ -2,6 +2,9 @@
 import FFmpegAudio
 import Foundation
 
+// Keep the FFmpegAudio dependency confined to the streaming backend.
+typealias OnlineStreamCachePlan = StreamCacheConfiguration
+
 @PlaybackAudioActor final class StreamingPlaybackDeck: NSObject {
     var onChange: (() -> Void)?
     var onEnded: (() -> Void)?
@@ -142,15 +145,7 @@ import Foundation
     func load(url: URL, position: Double = 0, streamCache: OnlineStreamCachePlan? = nil) {
         clear()
         source = url
-        streamCacheConfig = streamCache.map { plan in
-            StreamCacheConfiguration(
-                partialFileURL: plan.makePartialFileURL == nil ? plan.partialFileURL : nil,
-                makePartialFileURL: plan.makePartialFileURL,
-                prefetchFullTrack: plan.prefetchFullTrack,
-                expectedByteCount: plan.expectedByteCount,
-                onComplete: plan.onComplete
-            )
-        }
+        streamCacheConfig = streamCache
         itemID = UUID()
         initialPosition = max(0, position)
         isLoading = true
