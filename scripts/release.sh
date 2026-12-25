@@ -43,8 +43,10 @@ assert info["CFBundleIcons"]["CFBundlePrimaryIcon"]["CFBundleIconName"] == "NeoM
 for name in ("AccountReference", "embedded.mobileprovision", "_CodeSignature"):
     assert not (app / name).exists(), f"公开未签名包不应包含 {name}"
 assert not list(app.rglob("*.xctest")), "发布包不应包含测试插件"
-for name in ("GPL-3.0.txt", "Nuke-LICENSE.txt", "ThirdPartyLicenses.txt", "PlayerSourceNotices.txt", "PlayerSourceManifest.json", "FFmpegAudioNotices.txt", "NeteaseSourceNotices.txt"):
-    assert (app / name).is_file(), f"缺少许可或来源资源：{name}"
+for name in ("GPL-3.0.txt", "Nuke-LICENSE.txt", "ThirdPartyLicenses.txt", "PlayerSourceNotices.txt", "PlayerSourceManifest.json", "FFmpegAudioNotices.txt", "AutoMixNotices.txt"):
+    if not (app / name).is_file():
+        print(f"::error::缺少许可或来源资源：{name}", flush=True)
+        sys.exit(1)
 PY
 
 staging=$(mktemp -d build/release/package.XXXXXX)
