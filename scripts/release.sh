@@ -43,8 +43,10 @@ assert info["CFBundleIcons"]["CFBundlePrimaryIcon"]["CFBundleIconName"] == "NeoM
 for name in ("AccountReference", "embedded.mobileprovision", "_CodeSignature"):
     assert not (app / name).exists(), f"公开未签名包不应包含 {name}"
 assert not list(app.rglob("*.xctest")), "发布包不应包含测试插件"
-for name in ("GPL-3.0.txt", "Nuke-LICENSE.txt", "ThirdPartyLicenses.txt", "PlayerSourceNotices.txt", "PlayerSourceManifest.json", "FFmpegAudioNotices.txt", "NeteaseSourceNotices.txt"):
+for name in ("GPL-3.0.txt", "Nuke-LICENSE.txt", "ThirdPartyLicenses.txt", "PlayerSourceNotices.txt", "PlayerSourceManifest.json", "FFmpegAudioNotices.txt"):
     assert (app / name).is_file(), f"缺少许可或来源资源：{name}"
+if Path("NeoMusic/Core/Netease").is_dir() or Path("NeoMusic/Resources/NeteaseSourceNotices.txt").is_file():
+    assert (app / "NeteaseSourceNotices.txt").is_file(), "缺少许可或来源资源：NeteaseSourceNotices.txt"
 forbidden_weak = {
     "_$s10Foundation4DateV2leoiySbAC_ACtFZ": "Date.<=(_:_:)",
     "_$s10Foundation4DateV2geoiySbAC_ACtFZ": "Date.>=(_:_:)",
