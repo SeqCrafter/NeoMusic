@@ -365,3 +365,40 @@ struct LxMusicSong: Codable, Equatable, Sendable, Identifiable {
         return seconds
     }
 }
+
+
+extension LxMusicSong {
+    private static func normalized(_ value: String) -> String {
+        value.folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    var canMatchRecording: Bool {
+        source.supportsBuiltInCatalog && duration.isFinite && duration > 0 &&
+        !Self.normalized(name).isEmpty && !["", "未知歌手", "未知艺人", "unknown", "unknown artist", "群星"].contains(Self.normalized(singer))
+    }
+
+    /// Never remove edition markers from a title or substitute a different performer.
+    func matchingRecordings(in songs: [Self], platforms: [LxSourceKey]) -> [Self] {
+        guard canMatchRecording else { return [] }
+        let title = Self.normalized(name), artist = Self.normalized(singer), album = Self.normalized(albumName)
+        let editions = ["现场", "演唱会", "伴奏", "翻唱", "纯音乐", "live", "remix", "instrumental", "acoustic", "karaoke"]
+        let matches = songs.filter { candidate in
+            candidate.source != source && platforms.contains(candidate.source) &&
+            candidate.duration > 0 && abs(duration - candidate.duration) <= 2 &&
+            Self.normalized(candidate.name) == title && Self.normalized(candidate.singer) == artist &&
+            !editions.contains { marker in
+                album.contains(marker) != Self.normalized(candidate.albumName).contains(marker)
+            }
+        }
+        func albumMatches(_ song: Self) -> Bool {
+            !album.isEmpty && Self.normalized(song.albumName) == album
+        }
+        let sorted = matches.sorted {
+            if albumMatches($0) != albumMatches($1) { return albumMatches($0) }
+            return abs(duration - $0.duration) < abs(duration - $1.duration)
+        }
+        var seen = Set<LxSourceKey>()
+        return sorted.filter { seen.insert($0.source).inserted }
+    }
+}

@@ -20,7 +20,7 @@ struct LxSourceSettingsPage: View {
             } header: {
                 Text("播放音质")
             } footer: {
-                Text("播放时按首选音质向音乐源脚本请求链接，脚本不支持时自动降低音质。")
+                Text("优先使用所选平台，失败时尝试其他音质和已启用的音乐源。仍不可用时，在其他平台查找歌名、歌手和时长相符的版本。")
             }
 
             Section {
@@ -60,6 +60,10 @@ struct LxSourceSettingsPage: View {
                 }
             } footer: {
                 Text("列表顺序即播放时的优先级。编辑列表可拖动排序，左滑可删除。")
+            }
+
+            if !sources.enabledScripts.isEmpty {
+                SourceCheckSection()
             }
 
             if !sources.updateAlerts.isEmpty {
@@ -154,7 +158,7 @@ private struct SourceRow: View {
         case .ready:
             Image(systemName: "checkmark.circle.fill")
                 .foregroundStyle(.green)
-                .accessibilityLabel("可用")
+                .accessibilityLabel("已初始化")
         case .failed:
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
@@ -275,7 +279,7 @@ struct LxSourceDetailPage: View {
         switch sources.statuses[script.id] ?? .idle {
         case .idle: return "等待加载脚本…"
         case .loading: return "正在初始化脚本…"
-        case .ready: return "脚本已就绪，可解析音乐链接。"
+        case .ready: return "脚本已初始化。可在音乐源列表中检测各平台的链接。"
         case .failed(let message): return message
         }
     }
@@ -391,5 +395,155 @@ struct LxSourceImportSheet: View {
         } catch {
             errorMessage = (error as? LxMusicError)?.errorDescription ?? error.localizedDescription
         }
+    }
+}
+
+private struct SourceCheckSection: View {
+    private struct Probe: Hashable {
+        let scriptID: String
+        let platform: LxSourceKey
+        let quality: LxMusicQuality
+    }
+
+    @Environment(LxSourceStore.self) private var sources
+    @State private var runID: UUID?
+    @State private var results: [Probe: LxSourceStore.CheckResult] = [:]
+    @State private var allQualities = true
+    @State private var progress = ""
+
+    var body: some View {
+        Section {
+            Picker("检测范围", selection: $allQualities) {
+                Text("首选音质").tag(false)
+                Text("全部音质").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .disabled(runID != nil)
+            Button {
+                if runID == nil {
+                    reset()
+                    runID = UUID()
+                } else {
+                    runID = nil
+                    progress = "已停止"
+                }
+            } label: {
+                HStack {
+                    if runID != nil { ProgressView().controlSize(.small) }
+                    Text(runID == nil ? "一键检测音乐源" : "停止检测")
+                    Spacer()
+                    Text(progress).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityIdentifier("sources.check")
+        } header: {
+            Text("音源检测")
+        } footer: {
+            Text("用《慌啥子嘛》逐档检查脚本和链接响应头，不播放歌曲。样本缺少的音质会标为未检测。链接可达不代表可以解码。")
+        }
+        .task(id: runID) {
+            guard let id = runID else { return }
+            await run(id)
+        }
+        .onChange(of: sources.enabledScripts) { reset() }
+        .onChange(of: sources.playbackQuality) { reset() }
+        .onChange(of: allQualities) { reset() }
+
+        if runID != nil || !results.isEmpty || !progress.isEmpty {
+            ForEach(sources.enabledScripts) { script in
+                Section(script.metadata.name) {
+                    let platforms = supported(script)
+                    if sources.statuses[script.id]?.isReady != true {
+                        Text("脚本尚未就绪，请检查初始化状态")
+                    } else if platforms.isEmpty {
+                        Text("没有可检测的在线平台")
+                    }
+                    ForEach(platforms) { platform in
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(platform.title).font(.subheadline.weight(.semibold))
+                            ForEach(probes(script, platform), id: \.self) { probe in
+                                resultRow(probe)
+                            }
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+            }
+        }
+    }
+
+    private func resultRow(_ probe: Probe) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(probe.quality.detailTitle).fontWeight(.medium)
+            Spacer(minLength: 4)
+            if let result = results[probe] {
+                switch result {
+                case .reachable: Image(systemName: "checkmark.circle").foregroundStyle(.green)
+                case .uncertain: Image(systemName: "questionmark.circle").foregroundStyle(.orange)
+                case .failed: Image(systemName: "xmark.circle").foregroundStyle(.red)
+                }
+                Text(result.message).multilineTextAlignment(.trailing)
+            } else {
+                Text(runID == nil ? "未检测" : "等待检测").foregroundStyle(.secondary)
+            }
+        }
+        .font(.footnote)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func reset() {
+        runID = nil
+        results.removeAll()
+        progress = ""
+    }
+
+    private func supported(_ script: LxStoredScript) -> [LxSourceKey] {
+        let caps = sources.statuses[script.id]?.capabilities
+        return LxSourceKey.catalogSources.filter { caps?[$0.rawValue]?.supports(LxSourceCapabilities.musicURL) == true }
+    }
+
+    private func probes(_ script: LxStoredScript, _ platform: LxSourceKey) -> [Probe] {
+        let qualities = allQualities ? Array(LxMusicQuality.allCases.reversed()) : [sources.playbackQuality]
+        return qualities.map { Probe(scriptID: script.id, platform: platform, quality: $0) }
+    }
+
+    private func run(_ id: UUID) async {
+        let scripts = sources.enabledScripts
+        let targets = LxSourceKey.catalogSources.filter { platform in
+            scripts.contains { supported($0).contains(platform) }
+        }
+        let keyword = "慌啥子嘛"
+        progress = "正在查询样本"
+        let pages = await LxCatalogClient().searchPages(keyword, sources: targets, page: 1, limit: 20)
+        guard runID == id, !Task.isCancelled else { return }
+        let total = scripts.reduce(0) { $0 + supported($1).count } * (allQualities ? LxMusicQuality.allCases.count : 1)
+        for script in scripts {
+            for (platform, page) in zip(targets, pages) where supported(script).contains(platform) {
+                let available = sources.statuses[script.id]?.capabilities?[platform.rawValue]?.qualitys ?? []
+                for probe in probes(script, platform) {
+                    guard runID == id, !Task.isCancelled else { return }
+                    progress = "\(platform.title) \(results.count + 1)/\(total)"
+                    let result: LxSourceStore.CheckResult
+                    if !available.contains(probe.quality) {
+                        result = .uncertain("脚本不支持此音质")
+                    } else {
+                        switch page {
+                        case .failure: result = .uncertain("曲库搜索失败，未检测")
+                        case .success(let value):
+                            if let song = value.songs.first(where: { $0.name == keyword }) {
+                                result = await sources.check(script, song: song, quality: probe.quality)
+                            } else {
+                                result = .uncertain("未找到样本，未检测")
+                            }
+                        }
+                    }
+                    guard runID == id, !Task.isCancelled else { return }
+                    results[probe] = result
+                }
+            }
+        }
+        progress = "检测完成"
+        runID = nil
     }
 }

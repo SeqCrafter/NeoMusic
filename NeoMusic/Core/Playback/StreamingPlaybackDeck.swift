@@ -625,7 +625,11 @@ import Foundation
 
     private func handleUnexpectedError(_ error: Error) {
         guard !usesAutoMixFile else { return }
-        AppLogger.failure(AppLogger.playback, "deck.stream.failed", error: error)
+        if let failure = error as? FFmpegAudioError {
+            AppLogger.playback.error("deck.stream.failed \(failure.localizedDescription, privacy: .public)")
+        } else {
+            AppLogger.failure(AppLogger.playback, "deck.stream.failed", error: error)
+        }
         failPreparation(error)
     }
 }

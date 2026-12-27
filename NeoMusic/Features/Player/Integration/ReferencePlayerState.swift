@@ -207,7 +207,11 @@ import FrontAMPlayer
         guard model.activeAutoMixDestination?.index != index else { return }
         model.removeQueueEntry(at: index)
     }
-    private static func coverURL(for song: LibrarySongItem) -> URL? {
+    static func coverURL(for song: LibrarySongItem) -> URL? {
+        if let id = song.artwork.loadID, let key = DeferredArtworkKey(rawValue: id),
+           key.domain == .music, let remote = key.remoteURL, LxArtworkCache.isKuwoLookup(remote) {
+            return LxArtworkCache.shared.cachedFileURL(for: remote) ?? remote
+        }
         if let url = song.artworkURL { return url }
         if case .file(let url) = song.artwork { return url }
         return nil

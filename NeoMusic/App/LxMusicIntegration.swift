@@ -101,7 +101,14 @@ final class LxMusicIntegration {
             throw LxMusicError.unavailable("无法识别歌曲")
         }
         guard let song = song(id: id) else { throw LxMusicError.unavailable("歌曲信息已丢失") }
-        let resolved = try await sources.musicURL(for: song)
+        let player = container.player
+        let failed = player.hasCurrent && player.current.id == id ? player.failedStreamURLs : []
+        let resolved = try await sources.resolvePlayback(for: song, cached: registry.allSongs(), excluding: failed) { [catalog] targets in
+            let query = "\(song.name) \(song.singer)"
+            let pages = await catalog.searchPages(query, sources: targets, page: 1, limit: 10)
+            return pages.flatMap { (try? $0.get().songs) ?? [] }
+        }
+        try Task.checkCancellation()
         return PlaybackResource(url: resolved.url, quality: resolved.quality.rawValue, songID: id)
     }
 
@@ -132,18 +139,19 @@ final class LxMusicIntegration {
         var firstError: Error?
         var succeeded = false
         var seen = Set<String>()
-        for source in targets {
-            try Task.checkCancellation()
-            do {
-                let value = try await catalog.search(query: keyword, source: source, page: page, limit: limit)
+        let pages = await catalog.searchPages(keyword, sources: targets, page: page, limit: limit)
+        try Task.checkCancellation()
+        for result in pages {
+            switch result {
+            case .success(let value):
                 succeeded = true
                 hasMore = hasMore || value.hasMore
                 for song in value.songs where seen.insert(song.id).inserted { songs.append(song) }
-            } catch {
-                if error is CancellationError { throw CancellationError() }
+            case .failure(let error):
                 if firstError == nil { firstError = error }
             }
         }
+        songs = LxCatalogClient.ranked(songs, keyword: keyword)
         if !succeeded, !targets.isEmpty, let firstError { throw firstError }
         registry.register(songs)
         publishOnlineSongs()
@@ -151,7 +159,7 @@ final class LxMusicIntegration {
     }
 
     func artwork(for song: LxMusicSong) -> Artwork {
-        guard let remote = song.artworkURL else { return .missing }
+        guard let remote = LxArtworkCache.lookupURL(for: song) else { return .missing }
         if let cached = LxArtworkCache.shared.cachedFileURL(for: remote) { return .file(cached) }
         let key = DeferredArtworkKey(domain: .music, session: sessionID, url: remote).rawValue
         return .deferred(id: key, placeholder: .missing)
@@ -285,8 +293,20 @@ extension LxMusicError: PlaybackErrorClassifying {
         switch self {
         case .noSourceAvailable, .unsupportedSource, .unsupportedAction, .unavailable:
             return errorDescription
-        default:
-            return nil
+        case .invalidResponse:
+            return "音乐源返回的链接无效，请在设置中检测音乐源。"
+        case .requestFailed(let reason):
+            let message = reason.lowercased()
+            if ["timeout", "timed out", "超时"].contains(where: message.contains) {
+                return "音乐源请求超时，请检查网络后重试。"
+            }
+            if ["网络", "互联网", "offline", "network", "连接", "internet"].contains(where: message.contains) {
+                return "无法连接音乐源，请检查网络。"
+            }
+            return "音乐源未能解析这首歌，请在设置中检测音乐源。"
+        case .invalidScript, .sourceInitFailed:
+            return "音乐源初始化失败，请在设置中重新加载。"
+        case .cancelled: return nil
         }
     }
 }

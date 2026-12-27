@@ -69,7 +69,13 @@ extension AppContainer {
                     case .flac24bit: .hiRes
                 }
                 return PlayerAudioQuality(title: "\(quality.title)（\(quality.detailTitle)）", kind: kind)
-            }, openAudioQualitySettings: openAudioQualitySettings)
+            }, openAudioQualitySettings: openAudioQualitySettings, playSimilar: { track in
+                guard let song = self.playerSimilarSong(id: track.id) else { return }
+                self.playSimilarSongs?(song)
+            }, canPlaySimilar: { track in
+                guard let song = self.playerSimilarSong(id: track.id) else { return false }
+                return self.supportsSimilarSongs?(song) == true
+            })
     }
 
     private func playerSimilarSong(id: String) -> LibrarySongItem? {

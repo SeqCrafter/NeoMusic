@@ -7,16 +7,20 @@ extension LxMusicSong {
                      artworkURL: URL?, qualities: [LxMusicQuality],
                      extras: [String: LxJSON] = [:]) -> LxMusicSong {
         let sorted = qualities.isEmpty ? [LxMusicQuality.k128] : Array(Set(qualities)).sorted { $0.rank > $1.rank }
-        let typeEntries: LxJSON = .array(sorted.map { quality in
-            .object(["type": .string(quality.rawValue), "size": .string("")])
-        })
         var typeDictionary: [String: LxJSON] = [:]
-        for quality in sorted { typeDictionary[quality.rawValue] = .object(["size": .string("")]) }
+        let typeEntries: LxJSON = .array(sorted.map { quality in
+            let key = quality.rawValue
+            var fields: [String: LxJSON] = ["size": extras["typeSizes"]?[key] ?? .string("")]
+            if let hash = extras["typeHashes"]?[key] { fields["hash"] = hash }
+            typeDictionary[key] = .object(fields)
+            fields["type"] = .string(key)
+            return .object(fields)
+        })
         var info: [String: LxJSON] = [
             "name": .string(name),
             "singer": .string(singer),
             "source": .string(source.rawValue),
-            "songmid": .string(songmid),
+            "songmid": extras["songmid"] ?? .string(songmid),
             "albumName": .string(albumName),
             "albumId": .string(albumId ?? ""),
             "interval": .string(formatDuration(duration)),
@@ -42,11 +46,36 @@ struct LxCatalogClient: Sendable {
         let hasMore: Bool
     }
 
-    private struct SearchPayload: Sendable {
-        let url: URL
-        let method: String
-        let headers: [String: String]
-        let body: Data?
+    func searchPages(_ query: String, sources: [LxSourceKey], page: Int, limit: Int) async -> [Result<SearchPage, Error>] {
+        typealias PageResult = Result<SearchPage, Error>
+        return await withTaskGroup(of: (Int, PageResult).self) { group in
+            for (index, source) in sources.enumerated() {
+                group.addTask {
+                    do {
+                        let result = try await search(query: query, source: source, page: page, limit: limit)
+                        return (index, .success(result))
+                    } catch {
+                        return (index, .failure(error))
+                    }
+                }
+            }
+            // Keep ties in catalog order regardless of network completion order.
+            var results = [PageResult?](repeating: nil, count: sources.count)
+            for await (index, result) in group { results[index] = result }
+            return results.compactMap { $0 }
+        }
+    }
+
+    static func ranked(_ songs: [LxMusicSong], keyword: String) -> [LxMusicSong] {
+        let query = keyword.lowercased()
+        func rank(_ song: LxMusicSong) -> Int {
+            let name = song.name.lowercased()
+            if name == query { return 0 }
+            if name.hasPrefix(query) { return 1 }
+            if name.contains(query) || song.singer.lowercased() == query { return 2 }
+            return 3
+        }
+        return songs.sorted { rank($0) < rank($1) }
     }
 
     private static let userAgent = "Mozilla/5.0 (Linux; U; Android 11.0.0; zh-cn; MI 11 Build/OPR1.170623.032) AppleWebKit/534.30 (KHTML, like Gecko) Version/4.0 Mobile Safari/534.30"
@@ -97,12 +126,17 @@ struct LxCatalogClient: Sendable {
 
     // MARK: - KW (酷我)
 
-    private func searchKuwo(keyword: String, page: Int, limit: Int) async throws -> SearchPage {
+    static func kuwoSearchRequest(keyword: String, page: Int, limit: Int) throws -> URLRequest {
         let encoded = Self.percentEncode(keyword)
-        let urlText = "http://search.kuwo.cn/r.s?client=kt&all=\(encoded)&pn=\(max(1, page - 1))&rn=\(limit)&uid=794762570&ver=kwplayer_ar_9.2.2.1&vipver=1&show_copyright_off=1&newver=1&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1&issubtitle=1"
+        let urlText = "https://search.kuwo.cn/r.s?client=kt&all=\(encoded)&pn=\(max(0, page - 1))&rn=\(limit)&uid=794762570&ver=kwplayer_ar_9.2.2.1&vipver=1&show_copyright_off=1&newver=1&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1&issubtitle=1"
         guard let url = URL(string: urlText) else { throw LxMusicError.invalidResponse }
         var request = URLRequest(url: url)
         request.setValue("Dalvik/2.1.0 (Linux; U; Android 9;)", forHTTPHeaderField: "User-Agent")
+        return request
+    }
+
+    private func searchKuwo(keyword: String, page: Int, limit: Int) async throws -> SearchPage {
+        let request = try Self.kuwoSearchRequest(keyword: keyword, page: page, limit: limit)
         let body = try await fetchJSON(request)
         let rawList = body["abslist"]?.array ?? []
         let total = Self.intValue(body["TOTAL"]) ?? rawList.count
@@ -114,7 +148,7 @@ struct LxCatalogClient: Sendable {
         return SearchPage(songs: songs, hasMore: page * limit < total)
     }
 
-    private static func kuwoSong(_ item: LxJSON) -> LxMusicSong? {
+    static func kuwoSong(_ item: LxJSON) -> LxMusicSong? {
         guard let rid = item["MUSICRID"]?.stringValue, !rid.isEmpty else { return nil }
         let songmid = rid.replacingOccurrences(of: "MUSIC_", with: "")
         let name = decodeHTML(item["SONGNAME"]?.stringValue ?? "")
@@ -123,34 +157,30 @@ struct LxCatalogClient: Sendable {
         let albumName = decodeHTML(item["ALBUM"]?.stringValue ?? "")
         let albumId = decodeHTML(item["ALBUMID"]?.stringValue ?? "")
         let duration = Self.doubleValue(item["DURATION"]) ?? 0
-        var qualities: [LxMusicQuality] = []
-        if let formatInfo = item["N_MINFO"]?.stringValue {
-            qualities = kuwoQualities(formatInfo)
-        }
-        let artworkURL = URL(string: "https://player.kuwo.cn/webmusic/sj/dtflagdate?flag=6&rid=MUSIC_\(songmid).jpg")
+        let formats = item["N_MINFO"]?.stringValue ?? item["MINFO"]?.stringValue ?? ""
+        let sizes = kuwoSizes(formats)
+        let qualities = sizes.keys.compactMap(LxMusicQuality.init(rawValue:))
         let extras: [String: LxJSON] = [
+            "typeSizes": .object(sizes),
             "songId": .string(songmid),
             "albumId": .string(albumId),
             "hash": .string("")
         ]
         return .make(source: .kw, songmid: songmid, name: name, singer: singer, albumName: albumName,
                      albumId: albumId.isEmpty ? nil : albumId, duration: duration,
-                     artworkURL: artworkURL, qualities: qualities, extras: extras)
+                     artworkURL: nil, qualities: qualities, extras: extras)
     }
 
-    private static func kuwoQualities(_ info: String) -> [LxMusicQuality] {
-        var found: [LxMusicQuality] = []
+    private static func kuwoSizes(_ info: String) -> [String: LxJSON] {
+        let qualities: [Int: LxMusicQuality] = [4000: .flac24bit, 2000: .flac, 320: .k320, 128: .k128]
+        var sizes: [String: LxJSON] = [:]
         for part in info.split(separator: ";") {
-            guard let bitrate = regexInt("bitrate:(\\d+)", in: String(part)) else { continue }
-            switch bitrate {
-            case 4000: found.append(.flac24bit)
-            case 2000: found.append(.flac)
-            case 320: found.append(.k320)
-            case 128: found.append(.k128)
-            default: break
-            }
+            guard let bitrate = regexInt("bitrate:(\\d+)", in: String(part)),
+                  let quality = qualities[bitrate] else { continue }
+            let size = part.split(separator: ",").first { $0.hasPrefix("size:") }?.dropFirst(5)
+            sizes[quality.rawValue] = .string(size?.uppercased() ?? "")
         }
-        return found
+        return sizes
     }
 
     // MARK: - KG (酷狗)
@@ -179,7 +209,7 @@ struct LxCatalogClient: Sendable {
         return SearchPage(songs: songs, hasMore: page * limit < total)
     }
 
-    private static func kugouSong(_ item: LxJSON) -> LxMusicSong? {
+    static func kugouSong(_ item: LxJSON) -> LxMusicSong? {
         guard let songmid = item["Audioid"]?.stringValue, !songmid.isEmpty else { return nil }
         let fileName = decodeHTML(item["OriSongName"]?.stringValue ?? "")
         guard !fileName.isEmpty else { return nil }
@@ -194,23 +224,31 @@ struct LxCatalogClient: Sendable {
         let albumId = item["AlbumID"]?.stringValue
         let duration = Self.doubleValue(item["Duration"]) ?? 0
         let fileHash = item["FileHash"]?.stringValue ?? ""
+        let formats: [(LxMusicQuality, String)] = [(.k128, ""), (.k320, "HQ"), (.flac, "SQ"), (.flac24bit, "Res")]
         var qualities: [LxMusicQuality] = []
-        if let size = Self.doubleValue(item["FileSize"]), size > 0 { qualities.append(.k128) }
-        if let size = Self.doubleValue(item["HQFileSize"]), size > 0 { qualities.append(.k320) }
-        if let size = Self.doubleValue(item["SQFileSize"]), size > 0 { qualities.append(.flac) }
-        if let size = Self.doubleValue(item["ResFileSize"]), size > 0 { qualities.append(.flac24bit) }
         var typeHashes: [String: LxJSON] = [:]
-        if let value = item["FileHash"]?.stringValue, !value.isEmpty { typeHashes["128k"] = .string(value) }
-        if let value = item["HQFileHash"]?.stringValue, !value.isEmpty { typeHashes["320k"] = .string(value) }
-        if let value = item["SQFileHash"]?.stringValue, !value.isEmpty { typeHashes["flac"] = .string(value) }
-        if let value = item["ResFileHash"]?.stringValue, !value.isEmpty { typeHashes["flac24bit"] = .string(value) }
+        var typeSizes: [String: LxJSON] = [:]
+        for (quality, prefix) in formats {
+            guard let size = item[prefix + "FileSize"]?.doubleValue, size > 0,
+                  let hash = item[prefix + "FileHash"]?.stringValue, !hash.isEmpty else { continue }
+            qualities.append(quality)
+            typeHashes[quality.rawValue] = .string(hash)
+            typeSizes[quality.rawValue] = .string(String(format: "%.2fMB", size / 1_048_576))
+        }
+        let artwork = ["AlbumImage", "Image"].compactMap { key -> URL? in
+            guard let value = item[key]?.stringValue else { return nil }
+            return LxArtworkCache.coverURL(value.replacingOccurrences(of: "{size}", with: "500"), domain: "kugou.com")
+        }.first
         let extras: [String: LxJSON] = [
+            "songmid": item["Audioid"] ?? .string(songmid),
+            "albumAudioId": item["MixSongID"] ?? .null,
+            "typeSizes": .object(typeSizes),
             "hash": .string(fileHash),
             "albumId": .string(albumId ?? ""),
             "typeHashes": .object(typeHashes)
         ]
         return .make(source: .kg, songmid: songmid, name: name, singer: singer, albumName: albumName,
-                     albumId: albumId, duration: duration, artworkURL: nil, qualities: qualities, extras: extras)
+                     albumId: albumId, duration: duration, artworkURL: artwork, qualities: qualities, extras: extras)
     }
 
     // MARK: - TX (QQ音乐)
@@ -233,7 +271,7 @@ struct LxCatalogClient: Sendable {
         return SearchPage(songs: songs, hasMore: page * limit < total)
     }
 
-    private static func qqSearchRequest(keyword: String, page: Int, limit: Int) -> URLRequest {
+    static func qqSearchRequest(keyword: String, page: Int, limit: Int) -> URLRequest {
         let guid = randomHexString(length: 32).uppercased()
         let packet: LxJSON = .object([
             "comm": .object([
@@ -280,7 +318,8 @@ struct LxCatalogClient: Sendable {
         let digest = Insecure.SHA1.hash(data: Data(text.utf8))
         let hash = digest.map { String(format: "%02x", $0) }.joined()
         let characters = Array(hash)
-        let part1Indexes = [23, 14, 6, 36, 16, 40, 7, 19]
+        // SHA-1 的十六进制字符串只有 0...39，原脚本中越界的字符不参与拼接。
+        let part1Indexes = [23, 14, 6, 36, 16, 7, 19]
         let part2Indexes = [16, 1, 32, 12, 19, 27, 8, 5]
         let scrambleValues = [89, 39, 179, 150, 218, 82, 58, 252, 177, 52, 186, 123, 120, 64, 242, 133, 143, 161, 121, 179]
         guard characters.count >= 40 else { return hash }

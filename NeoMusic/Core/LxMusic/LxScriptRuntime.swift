@@ -67,7 +67,13 @@ final class LxScriptRuntime: @unchecked Sendable {
         self.onLog = onLog
     }
 
-    deinit { close() }
+    deinit {
+        for pending in pending.values {
+            pending.continuation.resume(throwing: LxMusicError.cancelled)
+        }
+        for task in httpTasks.values { task.cancel() }
+        for item in timerTasks.values { item.cancel() }
+    }
 
     func start(script: String) async throws -> [String: LxSourceCapabilities] {
         try await withCheckedThrowingContinuation { continuation in

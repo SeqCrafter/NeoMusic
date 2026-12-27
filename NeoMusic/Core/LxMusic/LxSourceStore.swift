@@ -320,45 +320,120 @@ final class LxSourceStore {
     }
 
     func musicURL(for song: LxMusicSong, quality: LxMusicQuality? = nil) async throws -> ResolvedMusicURL {
+        try await musicURL(for: song, quality: quality, only: nil)
+    }
+
+    func resolvePlayback(for song: LxMusicSong, cached: @autoclosure () -> [LxMusicSong], excluding failed: Set<URL>,
+                         search: ([LxSourceKey]) async -> [LxMusicSong]) async throws -> ResolvedMusicURL {
+        try Task.checkCancellation()
+        do {
+            return try await musicURL(for: song, only: nil, excluding: failed)
+        } catch {
+            try Task.checkCancellation()
+            guard song.canMatchRecording, !(error is CancellationError) else { throw error }
+            let targets = LxSourceKey.catalogSources.filter { $0 != song.source && hasScript(for: $0) }
+            guard !targets.isEmpty else { throw error }
+            let localMatches = song.matchingRecordings(in: cached(), platforms: targets)
+            let remaining = targets.filter { key in !localMatches.contains { $0.source == key } }
+            for candidate in localMatches {
+                if let link = try await alternative(candidate, excluding: failed) { return link }
+            }
+            try Task.checkCancellation()
+            if !remaining.isEmpty {
+                let results = await search(remaining)
+                try Task.checkCancellation()
+                for candidate in song.matchingRecordings(in: results, platforms: remaining) {
+                    if let link = try await alternative(candidate, excluding: failed) { return link }
+                }
+            }
+            throw error
+        }
+    }
+
+    private func alternative(_ song: LxMusicSong, excluding failed: Set<URL>) async throws -> ResolvedMusicURL? {
+        try Task.checkCancellation()
+        do {
+            return try await musicURL(for: song, only: nil, excluding: failed)
+        } catch {
+            try Task.checkCancellation()
+            if error is CancellationError { throw error }
+            return nil
+        }
+    }
+
+    private func musicURL(for song: LxMusicSong, quality: LxMusicQuality? = nil, only scriptID: String?,
+                          excluding failed: Set<URL> = []) async throws -> ResolvedMusicURL {
         let target = quality ?? playbackQuality
         let candidates = enabledScripts.filter { script in
-            statuses[script.id]?.isReady == true
+            (scriptID == nil || script.id == scriptID)
+                && statuses[script.id]?.isReady == true
                 && currentCapabilities(for: script)?[song.source.rawValue]?.supports(LxSourceCapabilities.musicURL) == true
         }
         guard !candidates.isEmpty else {
             throw scripts.contains(where: \.enabled) ? LxMusicError.unsupportedSource(song.source.title) : LxMusicError.noSourceAvailable
         }
         var lastError: Error?
+        var unsupportedFormat: LxMusicError?
         for script in candidates {
             guard let runtime = runtimes[script.id] else { continue }
             let scriptQualities = Set(currentCapabilities(for: script)?[song.source.rawValue]?.qualitys ?? [])
             let songQualities = Set(song.availableQualities)
             let common = scriptQualities.intersection(songQualities)
             var attempts = LxMusicQuality.fallbacks(for: target).filter { common.contains($0) }
-            if attempts.isEmpty {
-                attempts = common.sorted { $0.rank > $1.rank }
+            if scriptID != nil {
+                guard common.contains(target) else { throw LxMusicError.unsupportedAction(target.rawValue) }
+                attempts = [target]
+            } else if attempts.isEmpty {
+                guard !common.isEmpty else {
+                    lastError = LxMusicError.unavailable("歌曲和音乐源没有共同支持的音质。")
+                    continue
+                }
+                attempts = common.sorted { $0.rank < $1.rank }
             }
-            if attempts.isEmpty { attempts = [.k128] }
             for attempt in attempts {
+                try Task.checkCancellation()
+                guard runtimes[script.id] === runtime else { break }
                 do {
                     let info: LxJSON = .object([
                         "type": .string(attempt.rawValue),
                         "musicInfo": song.musicInfo
                     ])
                     let result = try await runtime.request(source: song.source, action: LxSourceCapabilities.musicURL,
-                                                           info: info, timeout: 18)
+                                                           info: info, timeout: scriptID == nil ? 18 : 8)
                     let urlText: String? = if case .string(let value) = result { Optional(value) } else { result["url"]?.stringValue }
-                    guard let urlText, let url = URL(string: urlText),
+                    try Task.checkCancellation()
+                    guard let urlText, let url = URL(string: urlText.trimmingCharacters(in: .whitespacesAndNewlines)),
+                          url.host?.isEmpty == false,
                           let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
                         throw LxMusicError.invalidResponse
                     }
+                    guard runtimes[script.id] === runtime else { break }
+                    if failed.contains(url) { continue }
+                    // Diagnostics report the returned format. Playback skips unsupported formats.
+                    if scriptID == nil {
+                        var ext = url.pathExtension.lowercased()
+                        if song.source == .tx, !Self.standardAudioExtensions.contains(ext), !Self.unsupportedExtensions.contains(ext),
+                           let probe = try? await Self.probe(url, timeout: 3), [200, 206].contains(probe.statusCode) {
+                            ext = Self.responseExtension(probe)
+                        }
+                        try Task.checkCancellation()
+                        if Self.unsupportedExtensions.contains(ext) {
+                            unsupportedFormat = .unavailable("播放器不支持 \(ext.uppercased()) 格式，未找到可用的替代版本。")
+                            continue
+                        }
+                    }
+                    guard runtimes[script.id] === runtime else { break }
                     return ResolvedMusicURL(url: url, quality: attempt, scriptName: script.metadata.name)
                 } catch {
                     lastError = error
+                    try Task.checkCancellation()
                     if error is CancellationError { throw CancellationError() }
+                    if case .requestFailed(let message) = error as? LxMusicError, message.contains("超时") { break }
                 }
             }
         }
+        if let unsupportedFormat { throw unsupportedFormat }
+        if !failed.isEmpty && lastError == nil { throw LxMusicError.unavailable("音频流打开或解码失败，未找到其他链接。") }
         throw lastError ?? LxMusicError.unavailable("所有音乐源脚本都无法解析该歌曲")
     }
 
@@ -410,5 +485,120 @@ final class LxSourceStore {
             }
         }
         return nil
+    }
+}
+
+extension LxSourceStore {
+    nonisolated private static let standardAudioExtensions: Set<String> = [
+        "mp3", "flac", "aac", "m4a", "mp4", "wav", "ogg", "opus", "ape", "alac"
+    ]
+    nonisolated private static let unsupportedExtensions: Set<String> = ["mflac", "mgg"]
+
+    enum CheckResult: Equatable {
+        case reachable(String)
+        case uncertain(String)
+        case failed(String)
+
+        var message: String {
+            switch self {
+            case .reachable(let value), .uncertain(let value), .failed(let value): value
+            }
+        }
+
+        static func headers(status: Int, mime: String?, length: Int64, quality: String, fileExtension: String = "") -> Self {
+            let label = "HTTP \(status)"
+            switch status {
+            case 200, 206:
+                if length == 0 { return .failed("\(label) · 空响应") }
+                let type = mime?.lowercased() ?? ""
+                let ext = fileExtension.lowercased()
+                let suffix = ext.isEmpty || ext.count > 10 || !ext.allSatisfy({ $0.isLetter || $0.isNumber })
+                    ? "" : ext.uppercased()
+                let format = suffix.isEmpty ? (type.hasPrefix("audio/") ? String(type.dropFirst(6)).uppercased() : "二进制") : suffix
+                let size = length > 0 ? ByteCountFormatter.string(fromByteCount: length, countStyle: .file) : ""
+                let details = [format, size].filter { !$0.isEmpty }.joined(separator: " · ")
+                if type.hasPrefix("audio/") || type == "application/octet-stream" || type == "video/mp4" {
+                    if LxSourceStore.unsupportedExtensions.contains(ext) {
+                        return .failed("\(label) · 格式不支持\n\(details)")
+                    }
+                    if ["FLAC", "FLAC 24bit"].contains(quality), ["mp3", "aac", "opus"].contains(ext) {
+                        return .uncertain("\(label) · 音质不符\n\(details)")
+                    }
+                    if !suffix.isEmpty && !LxSourceStore.standardAudioExtensions.contains(ext) {
+                        return .uncertain("\(label) · 格式待确认\n\(details)")
+                    }
+                    return .reachable("\(label) · 链接可达\n\(details)")
+                }
+                if type.hasPrefix("text/") || type.contains("json") {
+                    return .failed("\(label) · 返回网页或文本")
+                }
+                return .uncertain("\(label) · 类型未知")
+            case 403, 405, 501:
+                return .uncertain("\(label) · 服务器拒绝探测")
+            default:
+                return .failed("\(label) · 链接异常")
+            }
+        }
+    }
+
+    /// Use the same resolution path as playback, without falling through to another script.
+    func check(_ script: LxStoredScript, song: LxMusicSong, quality target: LxMusicQuality) async -> CheckResult {
+        let link: ResolvedMusicURL
+        do {
+            link = try await musicURL(for: song, quality: target, only: script.id)
+        } catch {
+            switch error as? LxMusicError {
+            case .unsupportedAction: return .uncertain("样本无此音质")
+            case .invalidResponse: return .failed("脚本返回的链接无效")
+            case .requestFailed(let reason) where reason.contains("超时"):
+                return .failed("脚本请求超时")
+            case .unsupportedSource, .noSourceAvailable: return .failed("脚本未就绪或不支持该平台")
+            default: return .failed("脚本未能解析样本")
+            }
+        }
+        let quality = link.quality.detailTitle
+        do {
+            let http = try await Self.probe(link.url, timeout: 10)
+            return .headers(status: http.statusCode, mime: http.mimeType,
+                            length: http.expectedContentLength, quality: quality,
+                            fileExtension: Self.responseExtension(http))
+        } catch {
+            let code = (error as NSError).code
+            return .uncertain("链接探测失败（\(code)）")
+        }
+    }
+
+    private static func responseExtension(_ http: HTTPURLResponse) -> String {
+        let suffix = http.suggestedFilename.map { ($0 as NSString).pathExtension } ?? ""
+        return (suffix.isEmpty ? http.url?.pathExtension ?? "" : suffix).lowercased()
+    }
+
+    private static func probe(_ url: URL, timeout: TimeInterval) async throws -> HTTPURLResponse {
+        try Task.checkCancellation()
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.httpMethod = "HEAD"
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.timeoutIntervalForResource = timeout
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let (_, response) = try await session.data(for: request, delegate: HeaderProbeDelegate())
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        return http
+    }
+}
+
+private final class HeaderProbeDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        guard let scheme = request.url?.scheme?.lowercased(), ["http", "https"].contains(scheme) else {
+            completionHandler(nil)
+            return
+        }
+        var next = request
+        next.httpMethod = "HEAD"
+        completionHandler(next)
     }
 }

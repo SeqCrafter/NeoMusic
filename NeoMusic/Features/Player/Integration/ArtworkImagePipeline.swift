@@ -24,6 +24,12 @@ import UIKit
     }
 
     nonisolated static func load(_ request: PlayerArtworkRequest, usesTargetBounds: Bool = false) async throws -> UIImage {
+        if LxArtworkCache.isKuwoLookup(request.url) {
+            guard let file = await LxArtworkCache.shared.file(for: request.url),
+                  let image = await LocalArtworkImages.load(file, size: localSize(for: request, usesTargetBounds: usesTargetBounds))
+            else { throw URLError(.cannotDecodeContentData) }
+            return image
+        }
         if request.url.isFileURL {
             if let image = await LocalArtworkImages.load(request.url, size: localSize(for: request, usesTargetBounds: usesTargetBounds)) {
                 return image

@@ -216,7 +216,10 @@ extension NowPlayingModel {
         playbackRetryTask?.cancel()
         playbackRetryTask = nil
         retryingPlayback = false
-        if resetCount { playbackRetryCount = 0 }
+        if resetCount {
+            playbackRetryCount = 0
+            failedStreamURLs.removeAll()
+        }
     }
 
     static func actionablePlaybackErrorMessage(for error: Error) -> String? {
@@ -600,6 +603,7 @@ extension NowPlayingModel {
         if audio.isPlaybackConfirmed, !audio.isLoading, !resolvingResource, hasCurrent,
            let loadedEntry, loadedEntry == currentEntryID {
             playbackRetryCount = 0
+            if !failedStreamURLs.isEmpty { failedStreamURLs.removeAll() }
             history.record(historySong(), generation: playbackGeneration,
                            entry: loadedEntry, owner: resolvedOnlineOwnerID)
             beginOrUpdateReportingSession(
@@ -645,6 +649,8 @@ extension NowPlayingModel {
         }
         let shouldResume = isPlaying
         let actionable = Self.actionableEngineErrorMessage(for: error)
+        let online = hasCurrent && current.id.hasPrefix("lx:") && loadedResourceURL?.isFileURL == false
+        if online, let url = loadedResourceURL { failedStreamURLs.insert(url) }
         if actionable == nil, hasCurrent, playbackRetryCount < playbackRetryDelays.count {
             let delay = playbackRetryDelays[playbackRetryCount]
             playbackRetryCount += 1
@@ -674,7 +680,11 @@ extension NowPlayingModel {
         }
         cancelPlaybackRetry(resetCount: false)
         isPlaying = false
-        errorMessage = actionable ?? Self.unifiedPlaybackErrorMessage
+        if online && actionable == nil {
+            errorMessage = error.contains("解码") ? "音频解码失败，请尝试其他音质或版本。" : "无法打开音频流，请检查网络或更换音乐源。"
+        } else {
+            errorMessage = actionable ?? Self.unifiedPlaybackErrorMessage
+        }
         saveQueue()
         updateNowPlaying()
     }
@@ -691,6 +701,7 @@ extension NowPlayingModel {
             let limit = destination.timing.incomingTimeline.duration
             let target = limit > 0 ? min(limit, max(0, position)) : max(0, position)
             select(destination.index, at: target)
+            updateNowPlaying(allowBufferingGrace: false)
             return
         }
         lastAutoMixHandoff = nil
@@ -705,7 +716,7 @@ extension NowPlayingModel {
         recordReportingSeek(to: target)
         storedElapsed = target
         audio?.seek(to: target, source: source)
-        saveQueue(); updateNowPlaying()
+        saveQueue(); updateNowPlaying(allowBufferingGrace: false)
     }
 
     func startCurrent(at position: Double = 0) {

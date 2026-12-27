@@ -927,6 +927,7 @@ final class NowPlayingModel {
     var retryingPlayback = false
     @ObservationIgnored var playbackRetryTask: Task<Void, Never>?
     @ObservationIgnored var playbackRetryCount = 0
+    @ObservationIgnored var failedStreamURLs: Set<URL> = []
     @ObservationIgnored let playbackRetryDelays: [Duration]
     var actualQuality: String?
     @ObservationIgnored var resolveURL: ((String) -> URL?)?

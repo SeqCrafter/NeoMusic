@@ -113,6 +113,7 @@ final class SearchMusicIntegration {
 
     private func kindDidChange() {
         guard model.submitted else { return }
+        updatePagination()
         if model.cachedGroups[model.kind] == nil, !model.groups.isEmpty {
             model.cachedGroups[model.kind] = model.groups
         }
@@ -185,7 +186,7 @@ final class SearchMusicIntegration {
                 self.isLoadingMore = false
                 self.model.isLoading = false
                 self.model.isLoadingMore = false
-                self.model.hasMore = outcome.hasMore
+                self.updatePagination()
                 self.publishGroups()
                 self.onPublication?()
             } catch is CancellationError {
@@ -199,7 +200,7 @@ final class SearchMusicIntegration {
                 self.model.isLoading = false
                 self.model.isLoadingMore = false
                 if append {
-                    self.model.moreError = error.localizedDescription
+                    if self.model.kind == .song { self.model.moreError = error.localizedDescription }
                 } else {
                     self.model.error = error.localizedDescription
                     self.publishGroups()
@@ -217,8 +218,14 @@ final class SearchMusicIntegration {
         await runSearch(query: query, page: 1, append: false)?.value
     }
 
+    private func updatePagination() {
+        // FrontAM mounts an automatic loading row whenever the page has more results.
+        model.hasMore = model.kind == .song && hasMore
+        if model.kind != .song { model.moreError = nil }
+    }
+
     private func loadMore() async {
-        guard model.submitted, hasMore, !isLoadingMore, !currentQuery.isEmpty else { return }
+        guard model.kind == .song, model.submitted, hasMore, !isLoadingMore, !currentQuery.isEmpty else { return }
         await runSearch(query: currentQuery, page: currentPage + 1, append: true)?.value
     }
 
@@ -238,7 +245,8 @@ final class SearchMusicIntegration {
 
     private func mapItem(_ song: LxMusicSong) -> MusicSearchItem {
         let item = lx.item(for: song)
-        let subtitle = song.albumName.isEmpty ? song.singer : "\(song.singer) · \(song.albumName)"
+        let subtitle = [song.source.title, song.singer, song.albumName]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
         return MusicSearchItem(id: item.id, kind: .song, title: song.name, subtitle: subtitle,
                                artwork: item.artwork, song: item)
     }

@@ -2,6 +2,99 @@ import XCTest
 @testable import NeoMusic
 
 final class LxMusicSourceTests: XCTestCase {
+    @MainActor
+    func testSourceProbeClassifiesHeaders() {
+        typealias Check = LxSourceStore.CheckResult
+        guard case .reachable = Check.headers(status: 206, mime: "audio/mpeg", length: 512, quality: "128k"),
+              case .uncertain = Check.headers(status: 200, mime: "application/octet-stream", length: 1234567,
+                                              quality: "FLAC", fileExtension: "unknown"),
+              case .failed = Check.headers(status: 200, mime: "audio/flac", length: 123, quality: "FLAC", fileExtension: "MFLAC"),
+              case .uncertain = Check.headers(status: 200, mime: "audio/mpeg", length: 123, quality: "FLAC", fileExtension: "mp3"),
+              case .uncertain = Check.headers(status: 405, mime: nil, length: -1, quality: "128k"),
+              case .failed = Check.headers(status: 200, mime: "text/html", length: 345, quality: "128k"),
+              case .failed = Check.headers(status: 200, mime: "audio/flac", length: 0, quality: "FLAC")
+        else { return XCTFail("Incorrect source check classification") }
+    }
+
+    @MainActor
+    func testPlayerUsesDeferredKuwoCover() throws {
+        let song = LxMusicSong.make(source: .kw, songmid: "123456789", name: "慌啥子嘛", singer: "测试",
+                                    albumName: "", albumId: nil, duration: 90, artworkURL: nil, qualities: [.k128])
+        let remote = try XCTUnwrap(LxArtworkCache.lookupURL(for: song))
+        let id = DeferredArtworkKey(domain: .music, session: UUID(), url: remote).rawValue
+        let track = LibrarySongItem(id: song.id, title: song.name, artist: song.singer, album: "", albumArtist: "",
+                                    trackNumber: 0, artwork: .deferred(id: id, placeholder: .missing))
+        XCTAssertEqual(NeoMusicPlaybackSource.coverURL(for: track), LxArtworkCache.shared.cachedFileURL(for: remote) ?? remote)
+    }
+
+    func testKuwoPagesStartAtZero() throws {
+        for page in 1...2 {
+            let request = try LxCatalogClient.kuwoSearchRequest(keyword: "八千里路明月照", page: page, limit: 20)
+            let url = try XCTUnwrap(request.url)
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+            XCTAssertEqual(items?.first { $0.name == "pn" }?.value, String(page - 1))
+        }
+    }
+
+    func testKuwoArtworkAndSourceRanking() throws {
+        let item = try XCTUnwrap(LxJSON.parse("""
+        {"MUSICRID":"MUSIC_123","SONGNAME":"奇迹","N_MINFO":"level:p,bitrate:320,format:mp3,size:8.45Mb"}
+        """))
+        let song = try XCTUnwrap(LxCatalogClient.kuwoSong(item))
+        XCTAssertEqual(song.musicInfo["_types"]?["320k"]?["size"], .string("8.45MB"))
+        XCTAssertEqual(LxArtworkCache.lookupURL(for: song)?.query?.hasSuffix("rid=123"), true)
+        XCTAssertNil(LxArtworkCache.coverURL("https://fakekuwo.cn/a.jpg", domain: "kuwo.cn"))
+        XCTAssertEqual(LxArtworkCache.coverURL("http://img1.kwcdn.kuwo.cn/star/a.jpg", domain: "kuwo.cn")?.absoluteString,
+                       "https://img1.kuwo.cn/star/a.jpg")
+        XCTAssertEqual(LxArtworkCache.coverURL("http://img4.kuwo.cn/a.jpg\n", domain: "kuwo.cn")?.scheme, "https")
+        var live = song
+        live.name = "奇迹 (现场)"
+        let other = LxMusicSong.make(source: .tx, songmid: "abc", name: "奇迹", singer: "歌手",
+                                     albumName: "", albumId: nil, duration: 180, artworkURL: nil, qualities: [.k128])
+        XCTAssertEqual(LxCatalogClient.ranked([live, other, song], keyword: "奇迹"), [other, song, live])
+    }
+
+    func testKugouCoverAndQualityHashes() async throws {
+        let item = try XCTUnwrap(LxJSON.parse("""
+        {"Audioid":123,"MixSongID":456,"OriSongName":"奇迹","AlbumImage":"","Image":"http://imge.kugou.com/{size}/a.jpg",
+         "FileSize":123,"HQFileSize":234,"FileHash":"standard","HQFileHash":"high"}
+        """))
+        let song = try XCTUnwrap(LxCatalogClient.kugouSong(item))
+        XCTAssertEqual(song.artworkURL?.absoluteString, "https://imge.kugou.com/500/a.jpg")
+        XCTAssertEqual(song.musicInfo["songmid"], .number(123))
+        XCTAssertEqual(song.musicInfo["albumAudioId"], .number(456))
+        XCTAssertEqual(song.musicInfo["types"]?[0]?["hash"], .string("high"))
+        XCTAssertEqual(song.musicInfo["_types"]?["320k"]?["hash"], .string("high"))
+        XCTAssertEqual(song.musicInfo["_types"]?["128k"]?["hash"], .string("standard"))
+
+        let script = """
+        /** @name KG Test */
+        const { on, send, EVENT_NAMES } = globalThis.lx
+        on(EVENT_NAMES.request, async ({ info }) => {
+          const song = info.musicInfo
+          return [song.albumAudioId, song._types[info.type].hash].join('-')
+        })
+        send(EVENT_NAMES.inited, {sources: {
+          kg: {name: 'KG', type: 'music', actions: ['musicUrl'], qualitys: ['320k']}
+        }})
+        """
+        let runtime = LxScriptRuntime(scriptID: "kg-test", metadata: LxScriptMetadata(name: "KG Test"))
+        defer { runtime.close() }
+        _ = try await runtime.start(script: script)
+        let result = try await runtime.request(source: .kg, action: "musicUrl", info: .object([
+            "type": .string("320k"), "musicInfo": song.musicInfo
+        ]))
+        XCTAssertEqual(result.stringValue, "456-high")
+    }
+
+    func testQQSearchRequestForKissTheRain() throws {
+        let request = LxCatalogClient.qqSearchRequest(keyword: "kiss the rain", page: 1, limit: 30)
+        let url = try XCTUnwrap(request.url)
+        XCTAssertTrue(url.query?.hasPrefix("sign=zzc") == true)
+        let body = try XCTUnwrap(request.httpBody)
+        XCTAssertTrue(String(decoding: body, as: UTF8.self).contains("kiss the rain"))
+    }
+
     private let sampleScript = """
     /**
      * @name 测试音乐源
@@ -170,6 +263,36 @@ final class LxMusicSourceTests: XCTestCase {
     }
 
     @MainActor
+    func testQQSkipsUnsupportedFormatWithoutChangingPreference() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "LxMusicSourceTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = LxSourceStore(indexURL: root.appending(path: "sources.json"),
+                                  scriptDirectory: root.appending(path: "Scripts"), defaults: defaults)
+        let script = """
+        /**
+         * @name QQ Format Test
+         */
+        const { on, send, EVENT_NAMES } = globalThis.lx
+        on(EVENT_NAMES.request, async ({info}) => info.type === 'flac'
+          ? 'https://example.com/sample.MFLAC?test=1' : 'https://example.com/sample.mp3')
+        send(EVENT_NAMES.inited, {sources: {
+          tx: {name:'QQ', type:'music', actions:['musicUrl'], qualitys:['flac','320k']}
+        }})
+        """
+        _ = try await store.importScript(text: script)
+        store.playbackQuality = .flac
+        let song = LxMusicSong.make(source: .tx, songmid: "abc", name: "Test", singer: "",
+                                    albumName: "", albumId: nil, duration: 90, artworkURL: nil, qualities: [.flac, .k320])
+        let resolved = try await store.musicURL(for: song)
+        XCTAssertEqual(resolved.quality, .k320)
+        XCTAssertEqual(resolved.url.pathExtension, "mp3")
+        XCTAssertEqual(store.playbackQuality, .flac)
+    }
+
+    @MainActor
     func testSourceStoreRejectsInvalidScript() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -185,5 +308,117 @@ final class LxMusicSourceTests: XCTestCase {
             XCTAssertEqual(error, .invalidScript)
         }
         XCTAssertTrue(store.scripts.isEmpty)
+    }
+}
+
+extension LxMusicSourceTests {
+    private func sample(_ source: LxSourceKey, title: String = "轨道", singer: String = "测试歌手",
+                        album: String = "测试专辑", duration: Double = 180) -> LxMusicSong {
+        .make(source: source, songmid: source.rawValue, name: title, singer: singer,
+              albumName: album, albumId: nil, duration: duration, artworkURL: nil, qualities: [.flac, .k320])
+    }
+
+    func testRecordingMatchExcludesOtherEditionsAndRanksAlbum() {
+        let original = sample(.tx)
+        let preferred = sample(.kw, duration: 181)
+        let other = sample(.kg, album: "精选")
+        let results = original.matchingRecordings(in: [
+            original, sample(.mg), sample(.kw, title: "轨道 (Live)"), sample(.kg, singer: "翻唱"),
+            sample(.kg, duration: 183), sample(.kw, album: "精选"), other, preferred
+        ], platforms: [.kw, .kg])
+        XCTAssertEqual(results, [preferred, other])
+        XCTAssertFalse(sample(.tx, singer: "").canMatchRecording)
+        XCTAssertFalse(sample(.tx, duration: 0).canMatchRecording)
+        XCTAssertTrue(original.matchingRecordings(in: [sample(.kw, singer: "其他人"), sample(.kw, duration: 0),
+            sample(.kw, album: "巡演现场"), sample(.kw, title: "轨道 (伴奏)")], platforms: [.kw]).isEmpty)
+    }
+
+    @MainActor
+    private func withTestSources(_ body: (LxSourceStore, LxStoredScript) async throws -> Void) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "LxMusicSourceTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = LxSourceStore(indexURL: root.appending(path: "sources.json"),
+                                  scriptDirectory: root.appending(path: "Scripts"), defaults: defaults)
+        let script = try await store.importScript(text: """
+        /**
+         * @name Mock
+         */
+        const {on,send,EVENT_NAMES} = globalThis.lx
+        on(EVENT_NAMES.request, async ({source,info}) => {
+          if (source === 'tx') return 'https://example.invalid/a.mflac'
+          if (info.type === 'flac') throw new Error('fixture unavailable')
+          return 'https://example.invalid/kw.mp3'
+        })
+        send(EVENT_NAMES.inited, {sources:{
+          tx:{name:'QQ',type:'music',actions:['musicUrl'],qualitys:['flac','320k']},
+          kw:{name:'KW',type:'music',actions:['musicUrl'],qualitys:['flac','320k']}
+        }})
+        """)
+        try await body(store, script)
+    }
+
+    @MainActor
+    func testCachedAlternateAndExactQualityCheck() async throws {
+        try await withTestSources { store, script in
+            let song = sample(.tx)
+            let resolved = try await store.resolvePlayback(for: song, cached: [sample(.kw)], excluding: []) { _ in
+                XCTFail("Cached recording should avoid search")
+                return []
+            }
+            XCTAssertEqual(resolved.url.lastPathComponent, "kw.mp3")
+            XCTAssertEqual(resolved.quality, .k320)
+            let check = await store.check(script, song: sample(.kw), quality: .flac)
+            XCTAssertEqual(check, .failed("脚本未能解析样本"))
+            let missing = await store.check(script, song: sample(.kw), quality: .flac24bit)
+            XCTAssertEqual(missing, .uncertain("样本无此音质"))
+        }
+    }
+
+    @MainActor
+    func testDifferentScriptBeforeCrossPlatformAndFailedURLSkipped() async throws {
+        try await withTestSources { store, _ in
+            _ = try await store.importScript(text: """
+            /**
+             * @name Backup
+             */
+            const {on,send,EVENT_NAMES} = globalThis.lx
+            on(EVENT_NAMES.request, async () => 'https://example.invalid/backup.flac')
+            send(EVENT_NAMES.inited,{sources:{tx:{name:'QQ',type:'music',actions:['musicUrl'],qualitys:['flac']}}})
+            """)
+            let song = sample(.tx)
+            let link = try await store.resolvePlayback(for: song, cached: [sample(.kw)], excluding: []) { _ in
+                XCTFail("Should use the backup script")
+                return []
+            }
+            XCTAssertEqual(link.scriptName, "Backup")
+            let other = try await store.resolvePlayback(for: song, cached: [], excluding: [link.url]) { targets in
+                XCTAssertEqual(targets, [.kw])
+                return [self.sample(.kw)]
+            }
+            XCTAssertEqual(other.url.lastPathComponent, "kw.mp3")
+        }
+    }
+
+    @MainActor
+    func testFailureNeverChangesToDifferentSinger() async throws {
+        try await withTestSources { store, _ in
+            do {
+                _ = try await store.resolvePlayback(for: sample(.tx), cached: [], excluding: []) { _ in
+                    [self.sample(.kw, singer: "翻唱")]
+                }
+                XCTFail("Different recording selected")
+            } catch let error as LxMusicError {
+                XCTAssertTrue(error.actionablePlaybackMessage?.contains("格式") == true)
+            }
+        }
+    }
+
+    func testSafePlaybackFailureMessages() {
+        XCTAssertTrue(LxMusicError.requestFailed("请求超时").actionablePlaybackMessage?.contains("超时") == true)
+        XCTAssertTrue(LxMusicError.requestFailed("network failure").actionablePlaybackMessage?.contains("网络") == true)
+        XCTAssertFalse(LxMusicError.requestFailed("private-value").actionablePlaybackMessage?.contains("private-value") == true)
     }
 }
