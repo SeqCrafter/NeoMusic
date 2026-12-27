@@ -11,6 +11,7 @@ enum AppStoragePaths {
     static let lxArtworkCache = URL.cachesDirectory.appending(path: "LxArtwork", directoryHint: .isDirectory)
     static let navigationDiagnostics = URL.applicationSupportDirectory.appending(path: "NavigationDiagnostics", directoryHint: .isDirectory)
     static let artworkBackdrops = URL.cachesDirectory.appending(path: "ArtworkBackdrops.json")
+    static let amllLyricsCache = URL.cachesDirectory.appending(path: "AMLLLyrics", directoryHint: .isDirectory)
 
     static func musicDirectory(in documents: URL) -> URL {
         documents.appending(path: "音乐", directoryHint: .isDirectory)

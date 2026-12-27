@@ -20,6 +20,20 @@ struct AccountAvatar: View {
     }
 }
 
+struct OpenAccountPageAction {
+    var handler: (() -> Void)?
+
+    func callAsFunction() -> Bool {
+        guard let handler else { return false }
+        handler()
+        return true
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var openAccountPage = OpenAccountPageAction()
+}
+
 struct AccountButton: View {
     @Environment(LxSourceStore.self) private var sources
     @Environment(\.colorScheme) private var colorScheme

@@ -8,6 +8,7 @@ struct LxSourceSettingsPage: View {
     @State private var pendingDelete: LxStoredScript?
 
     var body: some View {
+        @Bindable var sources = sources
         List {
             Section {
                 Picker("首选音质", selection: $sources.playbackQuality) {

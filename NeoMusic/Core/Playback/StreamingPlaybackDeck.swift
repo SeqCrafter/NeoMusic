@@ -24,6 +24,11 @@ import Foundation
 
     var isStreamingNetwork: Bool { source?.isFileURL == false && !usesAutoMixFile }
 
+    var hasFinishedPlayback: Bool {
+        if let localNode { return localNode.hasFinishedPlayback }
+        return finishedPosition != nil || (audio?.hasReachedEOF == true && audio?.state == .stopped)
+    }
+
     var effects: AutoMixEffects? { localNode?.effects ?? streamEffects }
     private(set) var localNode: LocalFilePlaybackNode?
     private(set) var source: URL?
@@ -139,18 +144,9 @@ import Foundation
         renderGate?.updateStartHostTime(hostTime)
     }
 
-    func load(url: URL, position: Double = 0, streamCache: OnlineStreamCachePlan? = nil) {
+    func load(url: URL, position: Double = 0) {
         clear()
         source = url
-        streamCacheConfig = streamCache.map { plan in
-            StreamCacheConfiguration(
-                partialFileURL: plan.makePartialFileURL == nil ? plan.partialFileURL : nil,
-                makePartialFileURL: plan.makePartialFileURL,
-                prefetchFullTrack: plan.prefetchFullTrack,
-                expectedByteCount: plan.expectedByteCount,
-                onComplete: plan.onComplete
-            )
-        }
         itemID = UUID()
         initialPosition = max(0, position)
         isLoading = true
