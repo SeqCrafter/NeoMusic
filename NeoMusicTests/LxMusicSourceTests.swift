@@ -3,6 +3,26 @@ import XCTest
 
 final class LxMusicSourceTests: XCTestCase {
     @MainActor
+    func testImportsLargeFileWithUnicodeName() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "测试音源 v1.js")
+        let text = sampleScript + "\n//" + String(repeating: "音源", count: 100_000)
+        try text.write(to: url, atomically: true, encoding: .utf8)
+        let store = LxSourceStore(indexURL: root.appending(path: "index.json"),
+                                  scriptDirectory: root.appending(path: "scripts"))
+        let script = try await store.importScript(file: url)
+        XCTAssertEqual(store.statuses[script.id]?.isReady, true)
+        XCTAssertNil(script.sourceURL)
+        let repeated = try await store.importScript(from: url.path)
+        XCTAssertEqual(repeated.id, script.id)
+        XCTAssertEqual(store.scripts.count, 1)
+        try FileManager.default.removeItem(at: url)
+        XCTAssertEqual(store.scriptText(for: script), text)
+    }
+
+    @MainActor
     func testSourceProbeClassifiesHeaders() {
         typealias Check = LxSourceStore.CheckResult
         guard case .reachable = Check.headers(status: 206, mime: "audio/mpeg", length: 512, quality: "128k"),

@@ -93,9 +93,28 @@ final class LxSourceStore {
     // MARK: - Import / edit
 
     @discardableResult
+    func importScript(file url: URL) async throws -> LxStoredScript {
+        guard url.isFileURL else { throw LxMusicError.invalidScript }
+        let text: String
+        do {
+            text = try await Task.detached(priority: .userInitiated) {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                return try String(contentsOf: url, encoding: .utf8)
+            }.value
+        } catch {
+            throw LxMusicError.sourceInitFailed("无法读取脚本文件：\(error.localizedDescription)")
+        }
+        return try await importScript(text: text)
+    }
+
+    @discardableResult
     func importScript(from urlString: String) async throws -> LxStoredScript {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw LxMusicError.invalidScript }
+        if trimmed.hasPrefix("/"), !trimmed.hasPrefix("/*") {
+            return try await importScript(file: URL(filePath: trimmed))
+        }
         isImporting = true
         importError = nil
         defer { isImporting = false }
@@ -103,7 +122,7 @@ final class LxSourceStore {
         if let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
            scheme == "http" || scheme == "https" || scheme == "file" {
             if scheme == "file" {
-                text = try String(contentsOf: url, encoding: .utf8)
+                return try await importScript(file: url)
             } else {
                 var request = URLRequest(url: url, timeoutInterval: 20)
                 request.setValue("NeoMusic/1.0", forHTTPHeaderField: "User-Agent")

@@ -28,7 +28,7 @@ struct LxSourceSettingsPage: View {
                     VStack(alignment: .leading, spacing: 10) {
                         Label("尚未导入音乐源", systemImage: "music.note.house")
                             .font(.headline)
-                        Text("从 LX Music（落雪音乐）导出的自定义源脚本可通过链接或粘贴代码导入，脚本头部需要包含 @name 等信息。")
+                        Text("可通过链接、文件或粘贴代码导入 LX Music（落雪音乐）自定义源脚本，脚本头部需要包含 @name 等信息。")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                         Button("导入音乐源") { showsImport = true }
@@ -287,15 +287,23 @@ struct LxSourceDetailPage: View {
 
 struct LxSourceImportSheet: View {
     enum Mode: String, CaseIterable, Identifiable {
-        case link, code
+        case link, file, code
         var id: String { rawValue }
-        var title: String { self == .link ? "链接" : "粘贴脚本" }
+        var title: String {
+            switch self {
+            case .link: "链接"
+            case .file: "文件"
+            case .code: "粘贴脚本"
+            }
+        }
     }
 
     @Environment(LxSourceStore.self) private var sources
     @Environment(\.dismiss) private var dismiss
     @State private var mode = Mode.link
-    @State private var input = ""
+    @State private var link = ""
+    @State private var code = ""
+    @State private var selectedFile: URL?
     @State private var isImporting = false
     @State private var showsFileImporter = false
     @State private var errorMessage: String?
@@ -310,9 +318,10 @@ struct LxSourceImportSheet: View {
                 }
                 .pickerStyle(.segmented)
 
-                if mode == .link {
+                switch mode {
+                case .link:
                     Section {
-                        TextField("https://example.com/lx-source.js", text: $input)
+                        TextField("https://example.com/lx-source.js", text: $link)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
@@ -320,21 +329,34 @@ struct LxSourceImportSheet: View {
                     } footer: {
                         Text("支持 https 链接或本机文件路径。脚本需包含 @name 等头部注释。")
                     }
-                } else {
+                case .file:
                     Section {
-                        TextEditor(text: $input)
+                        if let selectedFile {
+                            Label(selectedFile.lastPathComponent, systemImage: "doc.text")
+                        }
+                        Button(selectedFile == nil ? "选择脚本文件…" : "重新选择…") { showsFileImporter = true }
+                            .accessibilityIdentifier("source.import.file")
+                    } footer: {
+                        Text("选择可信的 LX Music 自定义源脚本（.js），轻点「导入」后运行。")
+                    }
+                case .code:
+                    Section {
+                        TextEditor(text: $code)
                             .frame(minHeight: 240)
                             .font(.system(.footnote, design: .monospaced))
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
                             .accessibilityIdentifier("source.import.code")
-                        Button("从文件选择脚本…") { showsFileImporter = true }
                     } footer: {
-                        Text("粘贴 LX Music 自定义源脚本的完整内容，或从「文件」选择导出的 .js 脚本。")
+                        Text("粘贴 LX Music 自定义源脚本的完整内容。")
                     }
                 }
 
-                if let errorMessage {
+                if isImporting {
+                    Section {
+                        ProgressView("正在导入并初始化音乐源…")
+                    }
+                } else if let errorMessage {
                     Section {
                         Label(errorMessage, systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.red)
@@ -343,31 +365,26 @@ struct LxSourceImportSheet: View {
                 }
             }
             .navigationTitle("导入音乐源")
+            .disabled(isImporting)
+            .onChange(of: mode) { errorMessage = nil }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button(isImporting ? "关闭" : "取消") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("导入") {
                         Task { await performImport() }
                     }
-                    .disabled(isImporting || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(isImporting || !hasInput)
                 }
             }
             .fileImporter(isPresented: $showsFileImporter,
-                          allowedContentTypes: [UTType(filenameExtension: "js") ?? .plainText, .plainText]) { result in
+                          allowedContentTypes: [.javaScript, .plainText]) { result in
                 switch result {
                 case .success(let url):
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    do {
-                        input = try String(contentsOf: url, encoding: .utf8)
-                        mode = .code
-                        errorMessage = nil
-                    } catch {
-                        errorMessage = "无法读取脚本文件：\(error.localizedDescription)"
-                    }
+                    selectedFile = url
+                    errorMessage = nil
                 case .failure(let error):
                     errorMessage = error.localizedDescription
                 }
@@ -375,9 +392,16 @@ struct LxSourceImportSheet: View {
         }
     }
 
+    private var hasInput: Bool {
+        switch mode {
+        case .file: selectedFile != nil
+        case .link: link.contains { !$0.isWhitespace }
+        case .code: code.contains { !$0.isWhitespace }
+        }
+    }
+
     private func performImport() async {
-        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { return }
+        guard hasInput, !isImporting else { return }
         isImporting = true
         errorMessage = nil
         defer { isImporting = false }
@@ -385,9 +409,12 @@ struct LxSourceImportSheet: View {
             let imported: LxStoredScript
             switch mode {
             case .link:
-                imported = try await sources.importScript(from: value)
+                imported = try await sources.importScript(from: link)
+            case .file:
+                guard let selectedFile else { return }
+                imported = try await sources.importScript(file: selectedFile)
             case .code:
-                imported = try await sources.importScript(text: value)
+                imported = try await sources.importScript(text: code)
             }
             AppLogger.network.notice("lx.source.imported name=\(imported.metadata.name, privacy: .public)")
             dismiss()
