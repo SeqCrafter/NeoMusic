@@ -11,7 +11,7 @@ struct LxSourceSettingsPage: View {
         @Bindable var sources = sources
         List {
             Section {
-                Picker("首选音质", selection: $sources.playbackQuality) {
+                Picker("首选音质", selection: sources.usesCellular ? $sources.cellularQuality : $sources.playbackQuality) {
                     ForEach(LxMusicQuality.allCases) { quality in
                         Text("\(quality.title)（\(quality.detailTitle)）").tag(quality)
                     }

@@ -42,6 +42,12 @@ final class LxSourceStore {
         }
     }
 
+    var cellularQuality: LxMusicQuality {
+        didSet { defaults.set(cellularQuality.rawValue, forKey: AppDefaultsKey.lxCellularQuality) }
+    }
+    var usesCellular = false
+    var currentQuality: LxMusicQuality { usesCellular ? cellularQuality : playbackQuality }
+
     @ObservationIgnored private let indexURL: URL
     @ObservationIgnored private let scriptDirectory: URL
     @ObservationIgnored private let defaults: UserDefaults
@@ -58,6 +64,8 @@ final class LxSourceStore {
         let storedQuality = defaults.string(forKey: AppDefaultsKey.lxPlaybackQuality)
             .flatMap(LxMusicQuality.parse) ?? .flac
         playbackQuality = storedQuality
+        cellularQuality = defaults.string(forKey: AppDefaultsKey.lxCellularQuality)
+            .flatMap(LxMusicQuality.parse) ?? storedQuality
         loadIndex()
     }
 
@@ -164,8 +172,7 @@ final class LxSourceStore {
             scripts[index].sourceURL = sourceURL ?? scripts[index].sourceURL
             scripts[index].enabled = true
             persist()
-            await activate(scripts[index])
-            return scripts[index]
+            return try await activateImported(scripts[index])
         }
 
         let script = LxStoredScript(id: id, metadata: metadata, scriptFileName: fileName,
@@ -173,8 +180,17 @@ final class LxSourceStore {
                                     capabilities: [:])
         scripts.append(script)
         persist()
+        return try await activateImported(script)
+    }
+
+    private func activateImported(_ script: LxStoredScript) async throws -> LxStoredScript {
         await activate(script)
-        return script
+        if let message = statuses[script.id]?.errorMessage {
+            throw LxMusicError.sourceInitFailed("脚本已保存，但初始化失败：\(message)")
+        }
+        guard statuses[script.id]?.isReady == true,
+              let current = scripts.first(where: { $0.id == script.id }) else { throw LxMusicError.cancelled }
+        return current
     }
 
     func remove(id: String) {
@@ -382,7 +398,7 @@ final class LxSourceStore {
 
     private func musicURL(for song: LxMusicSong, quality: LxMusicQuality? = nil, only scriptID: String?,
                           excluding failed: Set<URL> = []) async throws -> ResolvedMusicURL {
-        let target = quality ?? playbackQuality
+        let target = quality ?? currentQuality
         let candidates = enabledScripts.filter { script in
             (scriptID == nil || script.id == scriptID)
                 && statuses[script.id]?.isReady == true
@@ -403,11 +419,8 @@ final class LxSourceStore {
                 guard common.contains(target) else { throw LxMusicError.unsupportedAction(target.rawValue) }
                 attempts = [target]
             } else if attempts.isEmpty {
-                guard !common.isEmpty else {
-                    lastError = LxMusicError.unavailable("歌曲和音乐源没有共同支持的音质。")
-                    continue
-                }
-                attempts = common.sorted { $0.rank < $1.rank }
+                lastError = LxMusicError.unavailable("歌曲和音乐源没有符合首选音质的共同音质。")
+                continue
             }
             for attempt in attempts {
                 try Task.checkCancellation()
@@ -465,7 +478,7 @@ final class LxSourceStore {
             guard let runtime = runtimes[script.id] else { continue }
             do {
                 let info: LxJSON = .object([
-                    "type": .string(playbackQuality.rawValue),
+                    "type": .string(currentQuality.rawValue),
                     "musicInfo": song.musicInfo
                 ])
                 let result = try await runtime.request(source: song.source, action: LxSourceCapabilities.lyric,
@@ -490,7 +503,7 @@ final class LxSourceStore {
             guard let runtime = runtimes[script.id] else { continue }
             do {
                 let info: LxJSON = .object([
-                    "type": .string(playbackQuality.rawValue),
+                    "type": .string(currentQuality.rawValue),
                     "musicInfo": song.musicInfo
                 ])
                 let result = try await runtime.request(source: song.source, action: LxSourceCapabilities.pic,

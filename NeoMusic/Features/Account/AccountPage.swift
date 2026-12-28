@@ -37,7 +37,7 @@ struct AccountPage: View {
                 } footer: {
                     Text(sources.enabledScripts.isEmpty
                         ? "导入 LX Music 自定义源脚本后即可搜索并播放音乐。"
-                        : "脚本按列表顺序依次尝试，可在「音乐源」中调整优先级、启用状态与音质。")
+                        : "脚本按列表顺序依次尝试，可在「音乐源」中调整优先级和启用状态。")
                 }
 
                 Section("播放与音频") {
@@ -45,7 +45,7 @@ struct AccountPage: View {
                         SettingsRowLabel(
                             title: "音质与音效",
                             systemImage: "waveform",
-                            detail: sources.playbackQuality.title
+                            detail: sources.currentQuality.title
                         )
                     }
                     .accessibilityIdentifier("account.quality")

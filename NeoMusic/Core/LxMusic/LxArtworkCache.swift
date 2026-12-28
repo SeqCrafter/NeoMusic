@@ -41,6 +41,20 @@ actor LxArtworkCache {
         return URL(string: "https://artistpicserver.kuwo.cn/pic.web?corp=kuwo&type=rid_pic&pictype=500&size=500&rid=\(song.songmid)")
     }
 
+    func storageBytes() -> Int64 {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
+        guard let files = FileManager.default.enumerator(
+            at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var total: Int64 = 0
+        for case let file as URL in files {
+            guard let values = try? file.resourceValues(forKeys: keys),
+                  values.isRegularFile == true, let size = values.fileSize else { continue }
+            total += Int64(size)
+        }
+        return total
+    }
+
     nonisolated func cachedFileURL(for remote: URL) -> URL? {
         guard remote.scheme?.lowercased().hasPrefix("http") == true else { return remote }
         let file = fileURL(for: remote)

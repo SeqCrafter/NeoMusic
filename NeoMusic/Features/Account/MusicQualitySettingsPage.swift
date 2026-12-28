@@ -9,13 +9,20 @@ struct MusicQualitySettingsPage: View {
         @Bindable var sources = sources
         Form {
             Section {
-                Picker("首选音质", selection: $sources.playbackQuality) {
+                Picker("Wi-Fi 播放", selection: $sources.playbackQuality) {
                     ForEach(LxMusicQuality.allCases) { quality in
                         Text("\(quality.title)（\(quality.detailTitle)）").tag(quality)
                     }
                 }
                 .pickerStyle(.navigationLink)
-                .accessibilityIdentifier("quality.preferred")
+                .accessibilityIdentifier("quality.wifi")
+                Picker("蜂窝网络播放", selection: $sources.cellularQuality) {
+                    ForEach(LxMusicQuality.allCases) { quality in
+                        Text("\(quality.title)（\(quality.detailTitle)）").tag(quality)
+                    }
+                }
+                .pickerStyle(.navigationLink)
+                .accessibilityIdentifier("quality.cellular")
             } header: {
                 Text("流播放音质")
             } footer: {

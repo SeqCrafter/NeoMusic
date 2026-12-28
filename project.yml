@@ -84,7 +84,7 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: NeoMusic
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: NO
-        MARKETING_VERSION: 0.3.4
+        MARKETING_VERSION: 0.3.5
         CURRENT_PROJECT_VERSION: 1
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_OBJC_BRIDGING_HEADER: NeoMusic/NeoMusic-Bridging-Header.h
@@ -111,7 +111,7 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
-        MARKETING_VERSION: 0.3.4
+        MARKETING_VERSION: 0.3.5
         CURRENT_PROJECT_VERSION: 1
         TARGETED_DEVICE_FAMILY: "1,2"
   NeoMusicTests:
