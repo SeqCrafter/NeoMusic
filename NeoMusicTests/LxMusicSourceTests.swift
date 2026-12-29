@@ -12,7 +12,12 @@ final class LxMusicSourceTests: XCTestCase {
         try text.write(to: url, atomically: true, encoding: .utf8)
         let store = LxSourceStore(indexURL: root.appending(path: "index.json"),
                                   scriptDirectory: root.appending(path: "scripts"))
-        let script = try await store.importScript(file: url)
+        let snapshot = try await LxSourceStore.readScriptFile(url)
+        XCTAssertEqual(snapshot, text)
+        XCTAssertTrue(store.scripts.isEmpty)
+        try FileManager.default.removeItem(at: url)
+        let script = try await store.importScript(text: snapshot)
+        try text.write(to: url, atomically: true, encoding: .utf8)
         XCTAssertEqual(store.statuses[script.id]?.isReady, true)
         XCTAssertNil(script.sourceURL)
         let repeated = try await store.importScript(from: url.path)

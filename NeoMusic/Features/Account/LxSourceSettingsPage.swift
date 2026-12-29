@@ -1,5 +1,6 @@
 import FrontAMNavigation
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct LxSourceSettingsPage: View {
@@ -91,8 +92,8 @@ struct LxSourceSettingsPage: View {
         .toolbar {
             if !sources.scripts.isEmpty { EditButton() }
         }
-        .sheet(isPresented: $showsImport) {
-            LxSourceImportSheet()
+        .navigationDestination(isPresented: $showsImport) {
+            LxSourceImportPage()
                 .environment(sources)
         }
         .confirmationDialog("删除音乐源？", isPresented: Binding(
@@ -285,7 +286,35 @@ struct LxSourceDetailPage: View {
     }
 }
 
-struct LxSourceImportSheet: View {
+private struct ScriptDocumentPicker: UIViewControllerRepresentable {
+    let onSelection: (URL?) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onSelection: onSelection) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.javaScript, .plainText], asCopy: true)
+        picker.delegate = context.coordinator
+        picker.allowsMultipleSelection = false
+        return picker
+    }
+
+    func updateUIViewController(_ picker: UIDocumentPickerViewController, context: Context) {}
+
+    @MainActor final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onSelection: (URL?) -> Void
+        init(onSelection: @escaping (URL?) -> Void) { self.onSelection = onSelection }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onSelection(urls.first)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onSelection(nil)
+        }
+    }
+}
+
+struct LxSourceImportPage: View {
     enum Mode: String, CaseIterable, Identifiable {
         case link, file, code
         var id: String { rawValue }
@@ -303,90 +332,97 @@ struct LxSourceImportSheet: View {
     @State private var mode = Mode.link
     @State private var link = ""
     @State private var code = ""
-    @State private var selectedFile: URL?
+    @State private var selectedFile: (name: String, text: String)?
+    @State private var isReading = false
     @State private var isImporting = false
     @State private var showsFileImporter = false
     @State private var errorMessage: String?
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Picker("导入方式", selection: $mode) {
-                    ForEach(Mode.allCases) { item in
-                        Text(item.title).tag(item)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                switch mode {
-                case .link:
-                    Section {
-                        TextField("https://example.com/lx-source.js", text: $link)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                            .accessibilityIdentifier("source.import.link")
-                    } footer: {
-                        Text("支持 https 链接或本机文件路径。脚本需包含 @name 等头部注释。")
-                    }
-                case .file:
-                    Section {
-                        if let selectedFile {
-                            Label(selectedFile.lastPathComponent, systemImage: "doc.text")
-                        }
-                        Button(selectedFile == nil ? "选择脚本文件…" : "重新选择…") { showsFileImporter = true }
-                            .accessibilityIdentifier("source.import.file")
-                    } footer: {
-                        Text("选择可信的 LX Music 自定义源脚本（.js），轻点「导入」后运行。")
-                    }
-                case .code:
-                    Section {
-                        TextEditor(text: $code)
-                            .frame(minHeight: 240)
-                            .font(.system(.footnote, design: .monospaced))
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                            .accessibilityIdentifier("source.import.code")
-                    } footer: {
-                        Text("粘贴 LX Music 自定义源脚本的完整内容。")
-                    }
-                }
-
-                if isImporting {
-                    Section {
-                        ProgressView("正在导入并初始化音乐源…")
-                    }
-                } else if let errorMessage {
-                    Section {
-                        Label(errorMessage, systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(.red)
-                            .font(.footnote)
-                    }
+        Form {
+            Picker("导入方式", selection: $mode) {
+                ForEach(Mode.allCases) { item in
+                    Text(item.title).tag(item)
                 }
             }
-            .navigationTitle("导入音乐源")
-            .disabled(isImporting)
-            .onChange(of: mode) { errorMessage = nil }
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(isImporting ? "关闭" : "取消") { dismiss() }
+            .pickerStyle(.segmented)
+
+            switch mode {
+            case .link:
+                Section {
+                    TextField("https://example.com/lx-source.js", text: $link)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .accessibilityIdentifier("source.import.link")
+                } footer: {
+                    Text("支持 https 链接或本机文件路径。脚本需包含 @name 等头部注释。")
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("导入") {
-                        Task { await performImport() }
+            case .file:
+                Section {
+                    if let selectedFile {
+                        Label(selectedFile.name, systemImage: "doc.text")
+                            .accessibilityIdentifier("source.import.selectedFile")
+                    } else if isReading {
+                        ProgressView("正在读取脚本…")
                     }
-                    .disabled(isImporting || !hasInput)
+                    Button(selectedFile == nil ? "选择脚本文件…" : "重新选择…") { showsFileImporter = true }
+                        .accessibilityIdentifier("source.import.file")
+                } footer: {
+                    Text("选择可信的 LX Music 自定义源脚本（.js），轻点「导入」后运行。")
+                }
+            case .code:
+                Section {
+                    TextEditor(text: $code)
+                        .frame(minHeight: 240)
+                        .font(.system(.footnote, design: .monospaced))
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .accessibilityIdentifier("source.import.code")
+                } footer: {
+                    Text("粘贴 LX Music 自定义源脚本的完整内容。")
                 }
             }
-            .fileImporter(isPresented: $showsFileImporter,
-                          allowedContentTypes: [.javaScript, .plainText]) { result in
-                switch result {
-                case .success(let url):
-                    selectedFile = url
-                    errorMessage = nil
-                case .failure(let error):
-                    errorMessage = error.localizedDescription
+
+            if isImporting {
+                Section {
+                    ProgressView("正在导入并初始化音乐源…")
+                }
+            } else if let errorMessage {
+                Section {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.red)
+                        .font(.footnote)
+                }
+            }
+        }
+        .navigationTitle("导入音乐源")
+        .disabled(isImporting || isReading)
+        .onChange(of: mode) { errorMessage = nil }
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("导入") {
+                    Task { await performImport() }
+                }
+                .disabled(isImporting || isReading || !hasInput)
+            }
+        }
+        .sheet(isPresented: $showsFileImporter) {
+            ScriptDocumentPicker { url in
+                showsFileImporter = false
+                guard let url else { return }
+                selectedFile = nil
+                errorMessage = nil
+                isReading = true
+                Task {
+                    defer { isReading = false }
+                    do {
+                        let text = try await LxSourceStore.readScriptFile(url)
+                        selectedFile = (url.lastPathComponent, text)
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
                 }
             }
         }
@@ -401,7 +437,7 @@ struct LxSourceImportSheet: View {
     }
 
     private func performImport() async {
-        guard hasInput, !isImporting else { return }
+        guard hasInput, !isReading, !isImporting else { return }
         isImporting = true
         errorMessage = nil
         defer { isImporting = false }
@@ -412,7 +448,7 @@ struct LxSourceImportSheet: View {
                 imported = try await sources.importScript(from: link)
             case .file:
                 guard let selectedFile else { return }
-                imported = try await sources.importScript(file: selectedFile)
+                imported = try await sources.importScript(text: selectedFile.text)
             case .code:
                 imported = try await sources.importScript(text: code)
             }

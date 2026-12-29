@@ -102,6 +102,12 @@ final class LxSourceStore {
 
     @discardableResult
     func importScript(file url: URL) async throws -> LxStoredScript {
+        let text = try await Self.readScriptFile(url)
+        return try await importScript(text: text)
+    }
+
+    // Acquire the file while the picker grant is valid. Never run code during selection.
+    static func readScriptFile(_ url: URL) async throws -> String {
         guard url.isFileURL else { throw LxMusicError.invalidScript }
         let text: String
         do {
@@ -113,7 +119,10 @@ final class LxSourceStore {
         } catch {
             throw LxMusicError.sourceInitFailed("无法读取脚本文件：\(error.localizedDescription)")
         }
-        return try await importScript(text: text)
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw LxMusicError.invalidScript
+        }
+        return text
     }
 
     @discardableResult
