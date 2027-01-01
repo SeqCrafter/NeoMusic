@@ -30,7 +30,11 @@ final class AppRuntime {
         guard startupTask == nil else { return }
         monitor.pathUpdateHandler = { [weak sources] path in
             let cellular = path.usesInterfaceType(.cellular)
-            Task { @MainActor in sources?.usesCellular = cellular }
+            let offline = path.status == .unsatisfied
+            Task { @MainActor in
+                sources?.isOffline = offline
+                if !offline { sources?.usesCellular = cellular }
+            }
         }
         monitor.start(queue: .main)
         NowPlayingWidgetCoordinator.shared.attach(runtime: self)

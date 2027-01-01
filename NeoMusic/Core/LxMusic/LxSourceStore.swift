@@ -45,6 +45,7 @@ final class LxSourceStore {
     var cellularQuality: LxMusicQuality {
         didSet { defaults.set(cellularQuality.rawValue, forKey: AppDefaultsKey.lxCellularQuality) }
     }
+    var isOffline = false
     var usesCellular = false
     var currentQuality: LxMusicQuality { usesCellular ? cellularQuality : playbackQuality }
 
@@ -342,7 +343,7 @@ final class LxSourceStore {
     func supportedQualities(for source: LxSourceKey) -> [LxMusicQuality] {
         var qualities = Set<LxMusicQuality>()
         for script in enabledScripts {
-            guard let capabilities = currentCapabilities(for: script)?[source.rawValue] else { continue }
+            guard let capabilities = statuses[script.id]?.capabilities?[source.rawValue] else { continue }
             guard capabilities.supports(LxSourceCapabilities.musicURL) else { continue }
             for quality in capabilities.qualitys { qualities.insert(quality) }
         }
@@ -361,6 +362,15 @@ final class LxSourceStore {
         let url: URL
         let quality: LxMusicQuality
         let scriptName: String
+        let fileExtension: String?
+
+        var playbackQuality: String {
+            // A lossy response to a lossless request tells us the codec, not the bitrate.
+            if quality.isLosslessOrHigher, let fileExtension, ["mp3", "aac", "opus"].contains(fileExtension) {
+                return fileExtension.uppercased()
+            }
+            return quality.rawValue
+        }
     }
 
     func musicURL(for song: LxMusicSong, quality: LxMusicQuality? = nil) async throws -> ResolvedMusicURL {
@@ -451,8 +461,8 @@ final class LxSourceStore {
                     guard runtimes[script.id] === runtime else { break }
                     if failed.contains(url) { continue }
                     // Diagnostics report the returned format. Playback skips unsupported formats.
+                    var ext = url.pathExtension.lowercased()
                     if scriptID == nil {
-                        var ext = url.pathExtension.lowercased()
                         if song.source == .tx, !Self.standardAudioExtensions.contains(ext), !Self.unsupportedExtensions.contains(ext),
                            let probe = try? await Self.probe(url, timeout: 3), [200, 206].contains(probe.statusCode) {
                             ext = Self.responseExtension(probe)
@@ -464,7 +474,8 @@ final class LxSourceStore {
                         }
                     }
                     guard runtimes[script.id] === runtime else { break }
-                    return ResolvedMusicURL(url: url, quality: attempt, scriptName: script.metadata.name)
+                    let format = Self.standardAudioExtensions.contains(ext) ? ext : nil
+                    return ResolvedMusicURL(url: url, quality: attempt, scriptName: script.metadata.name, fileExtension: format)
                 } catch {
                     lastError = error
                     try Task.checkCancellation()
@@ -478,7 +489,7 @@ final class LxSourceStore {
         throw lastError ?? LxMusicError.unavailable("所有音乐源脚本都无法解析该歌曲")
     }
 
-    func scriptLyrics(for song: LxMusicSong) async -> (original: String, translation: String)? {
+    func scriptLyrics(for song: LxMusicSong) async -> (original: String, translation: String, words: String)? {
         let candidates = enabledScripts.filter { script in
             statuses[script.id]?.isReady == true
                 && currentCapabilities(for: script)?[song.source.rawValue]?.supports(LxSourceCapabilities.lyric) == true
@@ -492,10 +503,11 @@ final class LxSourceStore {
                 ])
                 let result = try await runtime.request(source: song.source, action: LxSourceCapabilities.lyric,
                                                        info: info, timeout: 15)
-                let original = result["lyric"]?.stringValue ?? ""
-                guard !original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                let original = result["lyric"]?.stringValue ?? result.stringValue ?? ""
+                let words = result["lxlyric"]?.stringValue ?? result["yrc"]?.stringValue ?? ""
+                guard !original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !words.isEmpty else { continue }
                 let translation = result["tlyric"]?.stringValue ?? ""
-                return (original, translation)
+                return (original, translation, words)
             } catch {
                 continue
             }

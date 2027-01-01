@@ -1,8 +1,18 @@
+import Network
+import Synchronization
 import AVFoundation
 import UIKit
 import XCTest
 @testable import NeoMusic
 @testable import FrontAMPlayer
+
+extension XCTestCase {
+    func autoplayTestDefaults() -> UserDefaults {
+        let name = UUID().uuidString
+        addTeardownBlock { UserDefaults(suiteName: name)?.removePersistentDomain(forName: name) }
+        return UserDefaults(suiteName: name)!
+    }
+}
 
 @MainActor enum PlayerTestFixtures {
     @discardableResult nonisolated static func silentAudio(
@@ -17,6 +27,16 @@ import XCTest
         let file = try AVAudioFile(forWriting: url, settings: format.settings)
         try file.write(from: buffer)
         return url
+    }
+
+    // Write a second at a time so the fixture itself never allocates a full track.
+    static func writeLongAudio(at long: URL) throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 8_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8_000))
+        buffer.frameLength = buffer.frameCapacity
+        buffer.floatChannelData![0].initialize(repeating: 0, count: Int(buffer.frameLength))
+        let file = try AVAudioFile(forWriting: long, settings: format.settings)
+        for _ in 0...900 { try file.write(from: buffer) }
     }
 
     static func owner(tracks: [PlayerTrack]) -> NowPlayingModel {
@@ -37,8 +57,7 @@ import XCTest
 
     static func library() -> ReferenceLibrary {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        return ReferenceLibrary(reader: ReferenceLyricsReader(storageDirectory: root.appendingPathComponent("lyrics"),
-            root: root, resolveAudioURL: { _ in nil }))
+        return ReferenceLibrary(reader: ReferenceLyricsReader(root: root, resolveAudioURL: { _ in nil }))
     }
 
     nonisolated static func makeOfflineURLSession() -> URLSession {
@@ -94,4 +113,62 @@ final class OfflineTestURLProtocol: URLProtocol, @unchecked Sendable {
         client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
     }
     override func stopLoading() {}
+}
+
+@MainActor extension XCTestCase {
+    func serveAudio(_ file: URL, statusOverride: String? = nil,
+                    beforeAudio: (@Sendable (@escaping @Sendable () -> Void) -> Void)? = nil)
+        async throws -> (NWListener, URL) {
+        try await serveAudio(file, statusOverride: statusOverride, onFullResponse: nil, beforeAudio: beforeAudio)
+    }
+
+    func serveAudio(_ file: URL, statusOverride: String? = nil,
+                    onFullResponse: (@Sendable () -> Void)?, beforeAudio: (@Sendable (@escaping @Sendable () -> Void) -> Void)? = nil)
+        async throws -> (NWListener, URL) {
+        let audio = try Data(contentsOf: file)
+        let queue = DispatchQueue(label: "test.delayed-audio")
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let server = try NWListener(using: parameters)
+        let ready = expectation(description: "Loopback audio server is listening")
+        server.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
+        server.newConnectionHandler = { connection in
+            connection.start(queue: queue)
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
+                let headers = String(decoding: data ?? Data(), as: UTF8.self).lowercased()
+                let rangeHeader = headers.components(separatedBy: "\r\n").first { $0.hasPrefix("range: bytes=") }
+                let bounds = rangeHeader?.dropFirst("range: bytes=".count).split(separator: "-", omittingEmptySubsequences: false)
+                let start = bounds?.first.flatMap { Int($0) } ?? 0
+                let requestedEnd = bounds.flatMap { $0.count == 2 ? Int($0[1]) : nil }
+                let end = min(requestedEnd ?? audio.count - 1, audio.count - 1)
+                let partial = rangeHeader != nil && start >= 0 && start <= end
+                let probe = partial && start == 0 && end == 1
+                let body = partial ? Data(audio[start...end]) : audio
+                if body.count == audio.count { onFullResponse?() }
+                let status = statusOverride ?? (partial ? "206 Partial Content" : "200 OK")
+                let range = partial ? "Content-Range: bytes \(start)-\(end)/\(audio.count)\r\n" : ""
+                let header = "HTTP/1.1 \(status)\r\n\(range)Content-Type: audio/wav\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+                let send: @Sendable () -> Void = {
+                    if !probe, headers.hasPrefix("get /slow.wav ") {
+                        let prefix = body.count / 8
+                        connection.send(content: Data(header.utf8) + body.prefix(prefix), completion: .contentProcessed { _ in
+                            queue.asyncAfter(deadline: .now() + 2) {
+                                connection.send(content: Data(body.dropFirst(prefix)), completion: .contentProcessed { _ in connection.cancel() })
+                            }
+                        })
+                        return
+                    }
+                    connection.send(content: Data(header.utf8) + body, completion: .contentProcessed { _ in
+                        connection.cancel()
+                    })
+                }
+                if !probe, let beforeAudio { beforeAudio(send) }
+                else { queue.asyncAfter(deadline: .now() + (probe ? 0 : 0.25), execute: send) }
+            }
+        }
+        server.start(queue: queue)
+        await fulfillment(of: [ready], timeout: 3)
+        let port = try XCTUnwrap(server.port)
+        return (server, try XCTUnwrap(URL(string: "http://127.0.0.1:\(port.rawValue)")))
+    }
 }

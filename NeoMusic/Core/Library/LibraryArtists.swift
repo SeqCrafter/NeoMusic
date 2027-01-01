@@ -198,24 +198,24 @@ enum LibraryArtistCatalog {
                         entries[id]?.songs.append(song)
                     }
                 }
-            } else if onDevice {
+            } else if onDevice || OnlineSongIdentity.parseSourceAndSongID(song.id) != nil {
                 let artistCredits = resolveLocalField(song.artist)
                 let albumArtistCredits = song.albumArtist == song.artist ? [] : resolveLocalField(song.albumArtist)
                 if albumArtistCredits.isEmpty && artistCredits.count == 1 {
                     let (id, name) = artistCredits[0]
                     if entries[id] == nil { entries[id] = .init(id: id, name: name) }
-                    entries[id]?.isDownloaded = true
+                    if onDevice { entries[id]?.isDownloaded = true }
                     entries[id]?.songs.append(song)
                 } else {
                     var seenArtists = Set<LibraryArtistIdentity>()
                     for (id, name) in artistCredits where seenArtists.insert(id).inserted {
                         if entries[id] == nil { entries[id] = .init(id: id, name: name) }
-                        entries[id]?.isDownloaded = true
+                        if onDevice { entries[id]?.isDownloaded = true }
                         entries[id]?.songs.append(song)
                     }
                     for (id, name) in albumArtistCredits where seenArtists.insert(id).inserted {
                         if entries[id] == nil { entries[id] = .init(id: id, name: name) }
-                        entries[id]?.isDownloaded = true
+                        if onDevice { entries[id]?.isDownloaded = true }
                         entries[id]?.songs.append(song)
                     }
                 }
@@ -257,8 +257,9 @@ enum LibraryArtistCatalog {
             var seenAlbums = Set<String>()
             let trackAlbums: [LibraryShelfItem] = groups.keys.sorted().compactMap { id in
                 let known = albumsByID[id]
-                guard known != nil || (CatalogRouteIdentity.parseAlbumID(id) ?? 0) > 0 else { return nil }
                 let ordered = sortedGroups[id, default: []]
+                guard known != nil || (CatalogRouteIdentity.parseAlbumID(id) ?? 0) > 0
+                    || ordered.contains(where: { OnlineSongIdentity.parseSourceAndSongID($0.id) != nil }) else { return nil }
                 let addedOrder = ordered.lazy.map {
                     max($0.addedOrder, LibraryRecentAdditions.addedOrder(for: $0.favoriteAddedAt))
                 }.max() ?? 0
@@ -275,7 +276,7 @@ enum LibraryArtistCatalog {
                       !LibraryMetadataPlaceholder.isMissing(first.album) else { return nil }
                 let cover = ordered.first { $0.artwork != .missing } ?? first
                 return LibraryShelfItem(id: id, title: first.album, subtitle: first.albumArtist,
-                    artwork: cover.artwork, route: .album(id),
+                    artwork: cover.artwork, route: .album(id), isInLibrary: false,
                     addedOrder: addedOrder, year: first.year,
                     sourceOwnerID: first.onlineOwnerID, albumBackdrop: cover.artworkBackdrop)
             }

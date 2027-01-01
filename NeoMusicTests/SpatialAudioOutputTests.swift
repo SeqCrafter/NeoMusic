@@ -1,0 +1,1951 @@
+import AVFoundation
+import Synchronization
+import XCTest
+@testable import NeoMusic
+
+private final class RenderedFrameCounter: Sendable {
+    private let frames = Mutex<Int64>(0)
+
+    func advance(by count: Int64) -> Int64 {
+        frames.withLock { value in
+            let current = value
+            value += count
+            return current
+        }
+    }
+
+    var total: Int64 {
+        frames.withLock { $0 }
+    }
+}
+
+@MainActor
+final class SpatialAudioOutputTests: XCTestCase {
+    private func makeToneWAV(
+        in dir: URL,
+        name: String,
+        seconds: Double,
+        channels: UInt16 = 2,
+        sampleRate: UInt32 = 48_000,
+        frequency: Double = 440,
+        amplitude: Double = 0.4
+    ) throws -> URL {
+        let url = dir.appendingPathComponent(name)
+        let frames = Int((seconds * Double(sampleRate)).rounded())
+        let blockAlign = Int(channels) * 2
+        let byteRate = sampleRate * UInt32(blockAlign)
+        let dataBytes = UInt32(frames * blockAlign)
+        var data = Data(capacity: 44 + Int(dataBytes))
+        data.append(Data("RIFF".utf8))
+        var chunkSize = UInt32(36 + dataBytes).littleEndian
+        data.append(Data(bytes: &chunkSize, count: 4))
+        data.append(Data("WAVEfmt ".utf8))
+        var fmtSize = UInt32(16).littleEndian
+        data.append(Data(bytes: &fmtSize, count: 4))
+        var audioFormat = UInt16(1).littleEndian
+        data.append(Data(bytes: &audioFormat, count: 2))
+        var ch = channels.littleEndian
+        data.append(Data(bytes: &ch, count: 2))
+        var sr = sampleRate.littleEndian
+        data.append(Data(bytes: &sr, count: 4))
+        var br = byteRate.littleEndian
+        data.append(Data(bytes: &br, count: 4))
+        var ba = UInt16(blockAlign).littleEndian
+        data.append(Data(bytes: &ba, count: 2))
+        var bps = UInt16(16).littleEndian
+        data.append(Data(bytes: &bps, count: 2))
+        data.append(Data("data".utf8))
+        var ds = dataBytes.littleEndian
+        data.append(Data(bytes: &ds, count: 4))
+
+        var samples = [Int16](repeating: 0, count: frames * Int(channels))
+        for frame in 0..<frames {
+            let phase = 2.0 * Double.pi * frequency * Double(frame) / Double(sampleRate)
+            let value = Int16(max(-32767, min(32767, (sin(phase) * amplitude * 32767.0).rounded())))
+            for channel in 0..<Int(channels) {
+                samples[frame * Int(channels) + channel] = value.littleEndian
+            }
+        }
+        samples.withUnsafeBytes { data.append(contentsOf: $0) }
+        try data.write(to: url)
+        return url
+    }
+
+    private func makeTempDir() throws -> URL {
+        let dir = URL.temporaryDirectory.appendingPathComponent("SpatialAudioTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    func testEngineReadinessDoesNotPrimeOutput() async throws {
+        let ready = try await Task { @PlaybackAudioActor in
+            let graph = SharedAudioGraph()
+            defer { graph.stop() }
+            try graph.ensureEngineRunning()
+            return graph.engine.isRunning && !graph.spatialOutput.isRunning
+                && graph.engine.manualRenderingSampleTime == 0 && graph.bufferedLeadSeconds == 0
+        }.value
+        XCTAssertTrue(ready)
+    }
+
+    nonisolated private static func makeCountingOutput() -> (output: SpatialAudioOutputRenderer, counter: RenderedFrameCounter) {
+        let counter = RenderedFrameCounter()
+        let output = SpatialAudioOutputRenderer(sampleRate: 48_000, maximumFramesPerSlice: 512) { count, _, sample in
+            sample?.pointee = counter.advance(by: Int64(count))
+            return count
+        }
+        return (output, counter)
+    }
+
+    func testAutomaticFlushReplaysQueuedFramesBeforePullingNewAudio() throws {
+        let (output, counter) = Self.makeCountingOutput()
+        defer { output.stop() }
+        try output.start()
+        let renderer = try XCTUnwrap(output.value(forKey: "renderer") as? AVSampleBufferAudioRenderer)
+        let before = counter.total
+        XCTAssertGreaterThan(before, 12_000)
+        NotificationCenter.default.post(name: .AVSampleBufferAudioRendererWasFlushedAutomatically, object: renderer)
+        _ = output.allowedAudioSpatializationFormats // Synchronize with the pump queue.
+        XCTAssertLessThan(counter.total - before, 6_000)
+        XCTAssertGreaterThan(output.bufferedLeadSeconds, 0.2)
+    }
+
+    func testSlowSeekRequiresFutureStartAndRejectsMissedRetry() throws {
+        let first = try XCTUnwrap(SingAlongHandoff.nextSeek(
+            live: 24.5487, ready: 23.8873, attempts: 0, previousDuration: 0, duration: 120
+        ))
+        XCTAssertEqual(first, 24.5487 + SingAlongHandoff.localLookahead, accuracy: 0.0001)
+        let retry = try XCTUnwrap(SingAlongHandoff.nextSeek(
+            live: 24.826, ready: first, attempts: 1, previousDuration: 0.271, duration: 120
+        ))
+        let liveAfterSeek = 24.826 + 0.331
+        XCTAssertGreaterThan(retry, liveAfterSeek)
+        XCTAssertNil(try SingAlongHandoff.nextSeek(
+            live: liveAfterSeek, ready: retry, attempts: 2, previousDuration: 0.331, duration: 120
+        ))
+        XCTAssertThrowsError(try SingAlongHandoff.nextSeek(
+            live: retry + 0.28, ready: retry, attempts: 2, previousDuration: 0.8, duration: 120
+        ))
+    }
+
+    func testTimelineDoesNotAdvanceBeforeAudibleStartSeekOrResume() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for channels: UInt16 in [2, 4] {
+            let url = try makeToneWAV(in: dir, name: "prime-\(channels).wav", seconds: 8, channels: channels)
+            try await Task { @PlaybackAudioActor in
+                let backend = PlaybackAudioBackend()
+                let snapshots = Mutex<[PlaybackBackendSnapshot]>([])
+                backend.bootstrap(onSnapshot: { snapshot in
+                    snapshots.withLock { $0.append(snapshot) }
+                }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+                defer { backend.shutdown() }
+                let mix: PlaybackChannelMix = channels == 4 ? .fourChannelSingAlong(initialVocalLevel: 0.4) : .standard
+                backend.load(resource: PlaybackResource(url: url, channelMix: mix), next: nil,
+                             position: 0, generation: 1, sequence: 1)
+                backend.play(generation: 1, sequence: 2)
+                for sequence: UInt64 in [2, 3, 5] {
+                    var start = 0.0
+                    if sequence == 3 {
+                        start = 3
+                        backend.seek(to: start, generation: 1, sequence: 3)
+                    } else if sequence == 5 {
+                        let before = try XCTUnwrap(backend.player.currentPlaybackTime)
+                        backend.pause(generation: 1, sequence: 4)
+                        for _ in 0..<100 where backend.graph.spatialOutput.isRunning {
+                            try await Task.sleep(for: .milliseconds(5))
+                        }
+                        start = try XCTUnwrap(backend.player.currentPlaybackTime)
+                        XCTAssertEqual(start, before, accuracy: 0.05)
+                        backend.play(generation: 1, sequence: 5)
+                    }
+                    try await backend.player.waitUntilReady()
+                    if sequence != 5 {
+                        let first = try XCTUnwrap(backend.player.currentPlaybackTime)
+                        XCTAssertEqual(first, start, accuracy: 0.06)
+                        let rate = backend.effectivePlaybackRate(at: start)
+                        let anchor = PlaybackTimelineAnchor(baseElapsed: start, hostTimestamp: 10, rate: rate, duration: 8)
+                        XCTAssertEqual(anchor.elapsed(at: 10.55), start)
+                    }
+                    for _ in 0..<150 {
+                        if let last = snapshots.withLock({ $0.last }),
+                           last.playbackRate > 0 {
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(10))
+                    }
+                    let samples = snapshots.withLock { $0.filter { $0.sequence == sequence } }
+                    XCTAssertGreaterThan(samples.last?.playbackRate ?? 0, 0)
+                    if sequence == 5 {
+                        // Hot pause resumes immediately at rate 1 with no priming stall; verify real audio advances.
+                        try await Task.sleep(for: .milliseconds(150))
+                        XCTAssertGreaterThan(try XCTUnwrap(backend.player.currentPlaybackTime), start + 0.05)
+                    } else {
+                        XCTAssertFalse(samples.contains { ($0.elapsed ?? start) <= start && $0.playbackRate > 0 })
+                        XCTAssertGreaterThan(samples.last?.elapsed ?? 0, start)
+                    }
+                }
+            }.value
+        }
+    }
+
+    func testPauseClearsLeadAndResumesAtAudiblePosition() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for channels: UInt16 in [2, 4] {
+            let url = try makeToneWAV(in: dir, name: "pause-\(channels).wav", seconds: 5, channels: channels)
+            let state = try await Task { @PlaybackAudioActor in
+                let backend = PlaybackAudioBackend()
+                backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+                defer { backend.shutdown() }
+                let mix: PlaybackChannelMix = channels == 4 ? .fourChannelSingAlong(initialVocalLevel: 0.4) : .standard
+                backend.load(resource: PlaybackResource(url: url, channelMix: mix), next: nil,
+                             position: 1, generation: 1, sequence: 1)
+                try await backend.player.waitUntilReady()
+                backend.play(generation: 1, sequence: 2)
+                try await backend.player.waitUntilReady()
+                let lead = backend.graph.bufferedLeadSeconds
+                let heard = backend.player.currentPlaybackTime ?? -1
+                backend.pause(generation: 1, sequence: 3)
+                for _ in 0..<100 where backend.graph.spatialOutput.isRunning {
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+                let frozen = backend.player.currentPlaybackTime ?? -2
+                let holding = backend.graph.engine.isRunning && backend.graph.spatialOutput.isHoldingPausedBuffer
+                backend.play(generation: 1, sequence: 4)
+                try await backend.player.waitUntilReady()
+                let resumed = backend.player.currentPlaybackTime ?? -3
+                return (lead, heard, frozen, holding, resumed)
+            }.value
+            XCTAssertGreaterThan(state.0, 0.2)
+            XCTAssertEqual(state.1, state.2, accuracy: 0.15)
+            XCTAssertTrue(state.3)
+            XCTAssertEqual(state.2, state.4, accuracy: 0.15)
+        }
+    }
+
+    func testEngineOperatesInManualRenderingModeWithoutDirectDeviceOutput() async throws {
+        let graph = SharedAudioGraph()
+        let initial = await Task { @PlaybackAudioActor () -> (Bool, Double, AVAudioChannelCount, Bool) in
+            let engine = graph.engine
+            return (
+                engine.isInManualRenderingMode,
+                engine.manualRenderingFormat.sampleRate,
+                engine.manualRenderingFormat.channelCount,
+                engine.isRunning
+            )
+        }.value
+
+        XCTAssertTrue(initial.0, "AVAudioEngine must run in manual rendering mode to bypass RemoteIO")
+        XCTAssertEqual(initial.1, 48_000, accuracy: 0.1)
+        XCTAssertEqual(initial.2, 2)
+        XCTAssertFalse(initial.3)
+
+        let started = try await Task { @PlaybackAudioActor () -> Bool in
+            try graph.startIfNeeded()
+            return graph.engine.isRunning && graph.spatialOutput.isRunning
+        }.value
+        XCTAssertTrue(started)
+
+        let paused = await Task { @PlaybackAudioActor () -> Bool in
+            graph.pause()
+            return !graph.engine.isRunning && !graph.spatialOutput.isRunning
+        }.value
+        XCTAssertTrue(paused)
+
+        let restarted = try await Task { @PlaybackAudioActor () -> Bool in
+            try graph.startIfNeeded()
+            return graph.engine.isRunning
+        }.value
+        XCTAssertTrue(restarted)
+
+        let stopped = await Task { @PlaybackAudioActor () -> Bool in
+            graph.stop()
+            return !graph.engine.isRunning && graph.engine.isInManualRenderingMode
+        }.value
+        XCTAssertTrue(stopped)
+    }
+
+    func testSpatialRendererConfiguresStereoSpatializationAndLowLatencyLeadCap() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let toneURL = try makeToneWAV(in: dir, name: "tone_1k.wav", seconds: 3.0, frequency: 440, amplitude: 0.6)
+
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        defer { engine.shutdown() }
+
+        let subscription = backend.graph.analyzer.subscribe()
+        defer { withExtendedLifetime(subscription) {} }
+
+        let config = await Task { @PlaybackAudioActor () -> (AVAudioSpatializationFormats, Bool) in
+            (
+                backend.graph.spatialOutput.allowedAudioSpatializationFormats,
+                backend.graph.spatialOutput.delaysRateChangeUntilHasSufficientMediaData
+            )
+        }.value
+        XCTAssertEqual(config.0, .monoStereoAndMultichannel)
+        XCTAssertFalse(config.1, "delaysRateChangeUntilHasSufficientMediaData must be false to prevent low-latency pump deadlock")
+
+        engine.load(url: toneURL, autoplay: true)
+
+        var maxLead: Double = 0
+        var sawNonZeroSpectrum = false
+        for _ in 0..<25 {
+            try await Task.sleep(for: .milliseconds(45))
+            let sample = await Task { @PlaybackAudioActor () -> (Double, [Float], Float) in
+                (
+                    backend.graph.bufferedLeadSeconds,
+                    backend.graph.spectrumLevels(),
+                    backend.player.rate
+                )
+            }.value
+            maxLead = max(maxLead, sample.0)
+            if sample.1.contains(where: { $0 > 0.01 }) {
+                sawNonZeroSpectrum = true
+            }
+        }
+
+        // 0.55s lead prevents AirPods Spatial Audio starvation on physical hardware while staying bounded.
+        XCTAssertLessThanOrEqual(maxLead, 0.62, "Buffered lead must remain bounded near 0.55s (observed \(maxLead)s)")
+        XCTAssertTrue(sawNonZeroSpectrum, "AudioSpectrumAnalyzer must continue receiving non-zero samples from offline rendering")
+    }
+
+    func testSingAlongAndAutoMixRemainFunctionalThroughSpatialPipeline() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let origURL = try makeToneWAV(in: dir, name: "orig.wav", seconds: 4.0, channels: 2)
+        let accURL = try makeToneWAV(in: dir, name: "acc.wav", seconds: 4.0, channels: 4)
+
+        // Part 1: 4-channel sing-along playback, live vocal adjustment, and continuous 0.18s crossfade.
+        let singBackend = PlaybackAudioBackend()
+        let recordedSnapshots = Mutex<[PlaybackBackendSnapshot]>([])
+        let singResult = try await Task { @PlaybackAudioActor () -> (Double, Double, Float, Float, Bool) in
+            singBackend.bootstrap(
+                onSnapshot: { snapshot in
+                    recordedSnapshots.withLock { $0.append(snapshot) }
+                },
+                onAdvanced: { _, _, _ in },
+                onFinished: { _, _ in }
+            )
+            defer { singBackend.stop(generation: 99, sequence: 99) }
+
+            let original = PlaybackResource(url: origURL, quality: "lossless", songID: "spatial-sing")
+            singBackend.load(resource: original, next: nil, position: 0, generation: 1, sequence: 1)
+            singBackend.play(generation: 1, sequence: 2)
+            try await singBackend.player.waitUntilReady()
+            for _ in 0..<150 {
+                if singBackend.effectivePlaybackRate(at: singBackend.player.currentPlaybackTime) > 0 { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertGreaterThan(singBackend.effectivePlaybackRate(at: singBackend.player.currentPlaybackTime), 0)
+
+            recordedSnapshots.withLock { $0.removeAll() }
+            let acc = PlaybackResource(
+                url: accURL,
+                quality: "exhigh",
+                songID: "spatial-sing",
+                disablesAutoMix: true,
+                channelMix: .fourChannelSingAlong(initialVocalLevel: 0.5)
+            )
+            let preOnElapsed = try XCTUnwrap(singBackend.player.currentPlaybackTime)
+            let preOnTime = ProcessInfo.processInfo.systemUptime
+            let onSnap = try await singBackend.replaceResource(
+                resource: acc,
+                expectedGeneration: 1,
+                nextGeneration: 2,
+                sequence: 3,
+                fallbackElapsed: 0.08,
+                fadesTransition: true,
+                onSwapped: { _ in true }
+            )
+            XCTAssertEqual(
+                try XCTUnwrap(onSnap.elapsed) - preOnElapsed,
+                onSnap.hostTimestamp - preOnTime, accuracy: 0.06
+            )
+            singBackend.setSingAlongVocalLevel(0.2)
+            try await Task.sleep(for: .milliseconds(40))
+
+            let preOffElapsed = try XCTUnwrap(singBackend.player.currentPlaybackTime)
+            let preOffTime = ProcessInfo.processInfo.systemUptime
+            let offSnap = try await singBackend.replaceResource(
+                resource: original,
+                expectedGeneration: 2,
+                nextGeneration: 3,
+                sequence: 4,
+                fallbackElapsed: 0.3,
+                fadesTransition: true,
+                onSwapped: { _ in true }
+            )
+            XCTAssertEqual(
+                try XCTUnwrap(offSnap.elapsed) - preOffElapsed,
+                offSnap.hostTimestamp - preOffTime, accuracy: 0.06
+            )
+            return (
+                onSnap.playbackRate,
+                offSnap.playbackRate,
+                singBackend.player.volume,
+                singBackend.graph.masterVolume,
+                singBackend.graph.engine.isRunning
+            )
+        }.value
+
+        let snapshots = recordedSnapshots.withLock { $0 }
+        XCTAssertFalse(snapshots.contains { $0.playbackRate == 0 }, "Sing-along crossfade must remain continuous")
+        XCTAssertGreaterThan(singResult.0, 0)
+        XCTAssertGreaterThan(singResult.1, 0)
+        XCTAssertEqual(singResult.2, 1.0, accuracy: 0.001)
+        XCTAssertEqual(singResult.3, 1.0, accuracy: 0.001)
+        XCTAssertTrue(singResult.4)
+
+        // Part 2: AutoMix exactEndHostTime, mixStartHostTime, and automatic track advance.
+        let songA = try makeToneWAV(in: dir, name: "mix_a.wav", seconds: 4.0, channels: 2)
+        let songB = try makeToneWAV(in: dir, name: "mix_b.wav", seconds: 4.0, channels: 2)
+
+        let advanceCount = Mutex(0)
+        let mixBackend = PlaybackAudioBackend { _, _, _, _, _ in
+            AutoMixTransitionPlan(
+                kind: .fallback,
+                outgoingStartTime: 1.0,
+                incomingStartTime: 0,
+                duration: 0.6,
+                outgoingEndPlaybackRate: 1,
+                incomingStartPlaybackRate: 1
+            )
+        }
+        let mixEngine = LocalPlaybackEngine(backend: mixBackend, activateSession: { true })
+        defer { mixEngine.shutdown() }
+        mixEngine.onAdvanced = { _ in
+            advanceCount.withLock { $0 += 1 }
+        }
+        mixEngine.autoMixEnabled = true
+
+        let resA = PlaybackResource(url: songA, songID: "local:a", entryID: UUID())
+        let resB = PlaybackResource(url: songB, songID: "local:b", entryID: UUID())
+        mixEngine.load(resource: resA, next: resB, position: 0, autoplay: true)
+
+        var sawExactEnd = false
+        var sawMixStart = false
+        for _ in 0..<220 {
+            let state = await Task { @PlaybackAudioActor () -> (Bool, Bool) in
+                (mixBackend.player.exactEndHostTime() != nil, mixBackend.mixStartHostTime != nil)
+            }.value
+            if state.0 { sawExactEnd = true }
+            if state.1 { sawMixStart = true }
+            if advanceCount.withLock({ $0 }) >= 1 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        XCTAssertTrue(sawExactEnd, "exactEndHostTime() must resolve under manual rendering mode")
+        XCTAssertTrue(sawMixStart, "AutoMix mixStartHostTime must schedule under manual rendering mode")
+        XCTAssertEqual(advanceCount.withLock { $0 }, 1, "AutoMix must advance exactly once")
+    }
+
+    func testSeekFlushesQueuedOutputAndNaturalEndDrainsTail() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let longSong = try makeToneWAV(in: dir, name: "seek_song.wav", seconds: 6.0, channels: 2)
+        let shortSong = try makeToneWAV(in: dir, name: "short_song.wav", seconds: 0.35, channels: 2)
+
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        defer { engine.shutdown() }
+
+        engine.load(url: longSong, autoplay: true)
+        for _ in 0..<100 {
+            if engine.isPlaybackConfirmed { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try await Task.sleep(for: .milliseconds(120))
+
+        engine.seek(to: 3.5)
+        _ = await engine.debugBackendState()
+        let postSeek = await Task { @PlaybackAudioActor () -> Double? in
+            backend.player.currentPlaybackTime
+        }.value
+        XCTAssertNotNil(postSeek)
+        XCTAssertGreaterThanOrEqual(postSeek ?? 0, 3.45, "Seek must jump immediately without reverting to flushed pre-seek position")
+
+        var finishedCount = 0
+        engine.onFinished = {
+            finishedCount += 1
+        }
+        engine.load(url: shortSong, autoplay: true)
+
+        for _ in 0..<150 {
+            if finishedCount >= 1 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(finishedCount, 1, "Short audio natural completion must drain tail and trigger onFinished")
+    }
+
+    func testAdvancePreparedFlushesQueuedOutput() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let songA = try makeToneWAV(in: dir, name: "adv_a.wav", seconds: 4.0, channels: 2)
+        let songB = try makeToneWAV(in: dir, name: "adv_b.wav", seconds: 4.0, channels: 2)
+
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        defer { engine.shutdown() }
+
+        engine.load(resource: PlaybackResource(url: songA, songID: "a"), next: PlaybackResource(url: songB, songID: "b"), position: 0, autoplay: true)
+        for _ in 0..<100 {
+            if engine.isPlaybackConfirmed { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try await Task.sleep(for: .milliseconds(120))
+
+        let beforeLead = await Task { @PlaybackAudioActor () -> Double in
+            backend.graph.bufferedLeadSeconds
+        }.value
+        XCTAssertGreaterThan(beforeLead, 0.2)
+
+        // Manual advancePrepared directly on the backend with shouldContinuePlaying=false must stop/flush the outgoing renderer queue.
+        let flushed = await Task { @PlaybackAudioActor () -> (Bool, Double, Bool) in
+            let ok = backend.advancePrepared(expectedGeneration: 1, nextGeneration: 2, shouldContinuePlaying: false, sequence: 50)
+            return (ok, backend.graph.bufferedLeadSeconds, backend.graph.spatialOutput.isRunning)
+        }.value
+        XCTAssertTrue(flushed.0)
+        XCTAssertEqual(flushed.1, 0, accuracy: 0.0001, "advancePrepared must flush stale outgoing spatial buffer")
+        XCTAssertFalse(flushed.2)
+    }
+
+    func testReplaceResourceAppliesRacedSeekDuringSwapCallback() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let songA = try makeToneWAV(in: dir, name: "race_a.wav", seconds: 6.0, channels: 2)
+        let songB = try makeToneWAV(in: dir, name: "race_b.wav", seconds: 6.0, channels: 2)
+
+        let backend = PlaybackAudioBackend()
+        await Task { @PlaybackAudioActor in
+            backend.bootstrap(
+                onSnapshot: { _ in },
+                onAdvanced: { _, _, _ in },
+                onFinished: { _, _ in }
+            )
+            backend.load(resource: PlaybackResource(url: songA, songID: "a"), next: nil, position: 0.5, generation: 1, sequence: 1)
+            try? await backend.player.waitUntilReady()
+            backend.play(generation: 1, sequence: 2)
+            try? await backend.player.waitUntilReady()
+        }.value
+        defer {
+            Task { @PlaybackAudioActor in backend.shutdown() }
+        }
+
+        let finalSnapshot = try await Task { @PlaybackAudioActor in
+            try await backend.replaceResource(
+                resource: PlaybackResource(url: songB, songID: "b"),
+                expectedGeneration: 1,
+                nextGeneration: 2,
+                sequence: 10,
+                fallbackElapsed: 0.5,
+                fadesTransition: false,
+                onSwapped: { _ in
+                    // Simulate a seek arriving from @MainActor under the pre-swap generation (1)
+                    // while onSwapped is in flight after PlaybackAudioBackend switched to generation (2).
+                    let done = RenderedFrameCounter()
+                    Task(priority: .userInteractive) { @PlaybackAudioActor in
+                        backend.seek(to: 3.25, generation: 1, sequence: 11)
+                        _ = done.advance(by: 1)
+                    }
+                    let deadline = Date().addingTimeInterval(2)
+                    while done.total == 0, Date() < deadline {
+                        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.002))
+                    }
+                    return true
+                }
+            )
+        }.value
+
+        XCTAssertEqual(finalSnapshot.sequence, 11, "Raced seek during onSwapped must advance snapshot sequence instead of being dropped")
+        let elapsed = finalSnapshot.elapsed ?? 0
+        XCTAssertGreaterThanOrEqual(elapsed, 3.2, "Raced seek during onSwapped must reposition the newly swapped deck")
+    }
+
+    func testConfigurationChangeRecoveryKeepsLocalPlaybackTimeContinuous() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let song = try makeToneWAV(in: dir, name: "route_switch.wav", seconds: 8.0, channels: 2)
+
+        let backend = PlaybackAudioBackend()
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        defer { engine.shutdown() }
+
+        engine.load(url: song, position: 1.5, autoplay: true)
+        for _ in 0..<100 {
+            if engine.isPlaybackConfirmed { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try await Task.sleep(for: .milliseconds(250))
+
+        let check = await Task { @PlaybackAudioActor () -> (Double, Double, Double, Double) in
+            let lead = backend.graph.bufferedLeadSeconds
+            let before = backend.player.currentPlaybackTime ?? -1
+            let engineBefore = backend.player.enginePlaybackTime ?? -1
+            backend.player.recoverAfterConfigurationChange()
+            let after = backend.player.currentPlaybackTime ?? -1
+            return (lead, before, engineBefore, after)
+        }.value
+
+        XCTAssertGreaterThan(check.0, 0.2, "Expected active buffered lead during playback")
+        XCTAssertGreaterThan(check.2, check.1 + 0.15, "Engine render head should lead audible time by bufferedLeadSeconds")
+        XCTAssertEqual(check.3, check.1, accuracy: 0.08, "Route/configuration recovery must not rewind or jump forward by bufferedLeadSeconds")
+    }
+
+    func testClockCatchUpResumesWithoutFiveSecondFreeze() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let song = try makeToneWAV(in: dir, name: "catchup_resume.wav", seconds: 15.0, channels: 2)
+
+        let engine = LocalPlaybackEngine(activateSession: { true })
+        defer { engine.shutdown() }
+
+        engine.load(url: song, position: 7.72, autoplay: true)
+        for _ in 0..<100 {
+            if engine.isPlaybackConfirmed { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(engine.isPlaybackConfirmed)
+
+        // Establish a steady forward clock slightly ahead of live elapsed so setup never triggers catch-up.
+        let anchorBase = max(engine.elapsed + 0.15, 8.0)
+        let baseNow = ProcessInfo.processInfo.systemUptime
+        engine.applySnapshotForTesting(PlaybackBackendSnapshot(
+            generation: 1, sequence: 99, isLoading: false, isCrossfading: false,
+            elapsed: anchorBase, duration: 15.0, playbackRate: 1.0,
+            isStreamingNetwork: false, canPreloadNetwork: false,
+            failedNextURL: nil, error: nil, hostTimestamp: baseNow
+        ))
+        XCTAssertEqual(engine.timelineAnchor.rate, 1.0)
+
+        // Simulate Bluetooth route-switch dip: audio pauses ~260ms behind display.
+        let dipTime = ProcessInfo.processInfo.systemUptime
+        engine.applySnapshotForTesting(PlaybackBackendSnapshot(
+            generation: 1, sequence: 99, isLoading: false, isCrossfading: false,
+            elapsed: anchorBase - 0.26, duration: 15.0, playbackRate: 0.0,
+            isStreamingNetwork: false, canPreloadNetwork: false,
+            failedNextURL: nil, error: nil, hostTimestamp: dipTime
+        ))
+        let held = engine.timelineAnchor.baseElapsed
+        XCTAssertEqual(engine.timelineAnchor.rate, 0.0, "Display clock must hold steady instead of snapping backward")
+        XCTAssertGreaterThanOrEqual(held, anchorBase)
+
+        // Simulate spatial.recover.cleared: audio resumes ~240ms behind held display.
+        // No further backend snapshot will arrive for 5s, so LocalPlaybackEngine must resume on its own.
+        let resumeTime = ProcessInfo.processInfo.systemUptime
+        engine.applySnapshotForTesting(PlaybackBackendSnapshot(
+            generation: 1, sequence: 99, isLoading: false, isCrossfading: false,
+            elapsed: held - 0.24, duration: 15.0, playbackRate: 1.0,
+            isStreamingNetwork: false, canPreloadNetwork: false,
+            failedNextURL: nil, error: nil, hostTimestamp: resumeTime
+        ))
+        XCTAssertEqual(engine.timelineAnchor.rate, 0.0, "Clock should keep holding while audio catches up")
+        XCTAssertEqual(engine.timelineAnchor.baseElapsed, held, accuracy: 0.001)
+
+        // At 100ms audio is still ~140ms behind held, so the clock must stay paused on held.
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(engine.timelineAnchor.rate, 0.0, "Clock should still hold before audio reaches held position")
+
+        // After catch-up (~240ms total, well under the 5s backend heartbeat), clock must resume forward from held.
+        var resumed = false
+        for _ in 0..<30 {
+            if engine.timelineAnchor.rate > 0 {
+                resumed = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(resumed, "Lyric clock must resume automatically after catch-up without waiting for the 5s heartbeat")
+        XCTAssertGreaterThanOrEqual(engine.elapsed, held, "Resumed lyric clock must continue forward without snapping backward")
+    }
+
+    func testSeekDuringHotPauseDoesNotResumeAudioPlayback() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let song = try makeToneWAV(in: dir, name: "hot_pause_seek.wav", seconds: 8.0, channels: 2)
+
+        let result = try await Task { @PlaybackAudioActor () -> (Bool, Bool, Float, Bool, Double, Double) in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.shutdown() }
+
+            backend.load(resource: PlaybackResource(url: song, songID: "hot-pause"), next: nil,
+                         position: 0.5, generation: 1, sequence: 1)
+            backend.play(generation: 1, sequence: 2)
+            try await backend.player.waitUntilReady()
+            for _ in 0..<100 where !backend.graph.spatialOutput.isRunning {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+
+            backend.pause(generation: 1, sequence: 3)
+            for _ in 0..<100 where !backend.graph.spatialOutput.isHoldingPausedBuffer {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let wasHolding = backend.graph.spatialOutput.isHoldingPausedBuffer
+
+            backend.seek(to: 4.0, generation: 1, sequence: 4)
+            try await Task.sleep(for: .milliseconds(150))
+
+            return (
+                wasHolding,
+                backend.isPlaying,
+                backend.player.rate,
+                backend.graph.spatialOutput.isRunning,
+                backend.graph.bufferedLeadSeconds,
+                backend.player.currentPlaybackTime ?? -1
+            )
+        }.value
+
+        XCTAssertTrue(result.0, "Expected backend to enter hot pause before seek")
+        XCTAssertFalse(result.1, "Backend must remain paused after seek during hot pause")
+        XCTAssertEqual(result.2, 0, "Deck rate must remain 0 after seek during hot pause")
+        XCTAssertFalse(result.3, "Spatial output must not restart while paused")
+        XCTAssertEqual(result.4, 0, accuracy: 0.001, "No audio should be queued while paused")
+        XCTAssertEqual(result.5, 4.0, accuracy: 0.1, "Paused position should stay at the seek target")
+    }
+
+    func testRouteSwitchHoldResyncsWithoutFiveSecondFreeze() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let song = try makeToneWAV(in: dir, name: "route_resync.wav", seconds: 12.0, channels: 2)
+
+        let engine = LocalPlaybackEngine(activateSession: { true })
+        defer { engine.shutdown() }
+
+        engine.load(url: song, position: 1.0, autoplay: true)
+        for _ in 0..<100 where !engine.isPlaybackConfirmed {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(engine.isPlaybackConfirmed)
+        XCTAssertGreaterThan(engine.timelineAnchor.rate, 0)
+
+        engine.holdClockForRouteSwitchForTesting(resyncDelay: .milliseconds(80))
+        let held = engine.timelineAnchor.baseElapsed
+        XCTAssertEqual(engine.timelineAnchor.rate, 0, "Route switch hold should immediately freeze extrapolation")
+
+        var resumed = false
+        for _ in 0..<30 {
+            if engine.timelineAnchor.rate > 0 {
+                resumed = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(resumed, "Route switch hold must resync promptly without waiting for the 5s backend heartbeat")
+        XCTAssertGreaterThanOrEqual(engine.elapsed, held - 0.01)
+    }
+
+    func testResumeHoldingBufferRefreshesHostTimeAnchorImmediately() async throws {
+        let (output, counter) = Self.makeCountingOutput()
+        defer { output.stop() }
+
+        try output.start()
+        let beforePause = counter.total
+        XCTAssertGreaterThan(beforePause, 12_000)
+        XCTAssertTrue(output.pauseHoldingBuffer())
+
+        try await Task.sleep(for: .milliseconds(220))
+        let nowBeforeResume = mach_absolute_time()
+        XCTAssertTrue(output.resumeHoldingBuffer())
+
+        let engineEnd = AVAudioFramePosition(counter.total)
+        let anchorHost = output.audibleHostTime(forEngineSampleTime: engineEnd)
+        XCTAssertGreaterThanOrEqual(anchorHost, nowBeforeResume, "Resuming from hot pause must immediately refresh host-time anchor")
+    }
+
+    func testAutoMixArmsUsingEnginePlaybackTimeBeforeLateMonitorWindow() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let songA = try makeToneWAV(in: dir, name: "automix_engine_a.wav", seconds: 10.0, channels: 2)
+        let songB = try makeToneWAV(in: dir, name: "automix_engine_b.wav", seconds: 6.0, channels: 2)
+
+        // outgoingStartTime=1.6s on a 10s track leaves 8.4s remaining (> 4.5s legacy fastWindow),
+        // exercising both enginePlaybackTime arming and AutoMix high-frequency polling.
+        let backend = PlaybackAudioBackend { _, _, _, _, _ in
+            AutoMixTransitionPlan(
+                kind: .fallback,
+                outgoingStartTime: 1.6,
+                incomingStartTime: 0,
+                duration: 0.8,
+                outgoingEndPlaybackRate: 1,
+                incomingStartPlaybackRate: 1
+            )
+        }
+        let engine = LocalPlaybackEngine(backend: backend, activateSession: { true })
+        defer { engine.shutdown() }
+        engine.autoMixEnabled = true
+
+        var advanced = 0
+        engine.onAdvanced = { _ in advanced += 1 }
+        engine.load(
+            resource: PlaybackResource(url: songA, songID: "local:long-a", entryID: UUID()),
+            next: PlaybackResource(url: songB, songID: "local:long-b", entryID: UUID()),
+            position: 0,
+            autoplay: true
+        )
+
+        var sawMixStart = false
+        var missedEntryPoint = false
+        for _ in 0..<250 {
+            let state = await Task { @PlaybackAudioActor () -> (Bool, String?) in
+                (backend.mixStartHostTime != nil, backend.autoMixStatus)
+            }.value
+            if state.0 { sawMixStart = true }
+            if state.1?.contains("已错过切入点") == true { missedEntryPoint = true }
+            if advanced >= 1 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        XCTAssertFalse(missedEntryPoint, "AutoMix must not falsely miss outgoingStartTime due to 0.55s lead + 250ms polling")
+        XCTAssertTrue(sawMixStart, "AutoMix must arm using enginePlaybackTime")
+        XCTAssertEqual(advanced, 1)
+    }
+
+    func testExitingSingAlongTo44100LocalFileAfterEnginePreRunCrossfadesWithoutPreFadeDrift() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let intro48 = try makeToneWAV(in: dir, name: "intro_48k.wav", seconds: 6.0, channels: 2, sampleRate: 48_000)
+        let orig441 = try makeToneWAV(in: dir, name: "orig_441.wav", seconds: 6.0, channels: 2, sampleRate: 44_100)
+        let acc441 = try makeToneWAV(in: dir, name: "acc_441.wav", seconds: 6.0, channels: 4, sampleRate: 44_100)
+
+        let recordedSnapshots = Mutex<[PlaybackBackendSnapshot]>([])
+        let result = try await Task { @PlaybackAudioActor () -> (Int, Double, Double, Double, Bool) in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { snapshot in
+                recordedSnapshots.withLock { $0.append(snapshot) }
+            }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.shutdown() }
+
+            // Start on a 48kHz track and advance the offline 48kHz engine by ~1.1s (100 slices)
+            // before any 44.1kHz node attaches. Without AVAudioPlayerNode clock calibration,
+            // AUMultiChannelMixer's 44.1kHz bus inherits a ~94ms positive offset on
+            // LocalFilePlaybackNode.engineTime and triggers pre_fade_drift (>60ms) when exiting sing-along.
+            backend.load(resource: PlaybackResource(url: intro48, quality: "lossless", songID: "drift-441"),
+                         next: nil, position: 0.2, generation: 1, sequence: 1)
+            backend.play(generation: 1, sequence: 2)
+            try await backend.player.waitUntilReady()
+            let preFormat = backend.graph.engine.manualRenderingFormat
+            let preBuf = AVAudioPCMBuffer(pcmFormat: preFormat, frameCapacity: 512)!
+            try backend.graph.withEngineLock {
+                for _ in 0..<100 {
+                    _ = try backend.graph.engine.renderOffline(512, to: preBuf)
+                }
+            }
+
+            let acc = PlaybackResource(
+                url: acc441,
+                quality: "exhigh",
+                songID: "drift-441",
+                disablesAutoMix: true,
+                channelMix: .fourChannelSingAlong(initialVocalLevel: 0.3)
+            )
+            _ = try await backend.replaceResource(
+                resource: acc,
+                expectedGeneration: 1,
+                nextGeneration: 2,
+                sequence: 3,
+                fallbackElapsed: backend.player.currentPlaybackTime ?? 0.5,
+                fadesTransition: false,
+                onSwapped: { _ in true }
+            )
+            for _ in 0..<150 {
+                if backend.effectivePlaybackRate(at: backend.player.currentPlaybackTime) > 0 { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+
+            recordedSnapshots.withLock { $0.removeAll() }
+            let preExitElapsed = try XCTUnwrap(backend.player.currentPlaybackTime)
+            let preExitUptime = ProcessInfo.processInfo.systemUptime
+            let start = ProcessInfo.processInfo.systemUptime
+            let offSnap = try await backend.replaceResource(
+                resource: PlaybackResource(url: orig441, quality: "lossless", songID: "drift-441"),
+                expectedGeneration: 2,
+                nextGeneration: 3,
+                sequence: 4,
+                fallbackElapsed: preExitElapsed,
+                fadesTransition: true,
+                onSwapped: { _ in true }
+            )
+            let durationMs = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+            let expectedElapsed = preExitElapsed + (offSnap.hostTimestamp - preExitUptime)
+            return (
+                durationMs,
+                offSnap.elapsed ?? -1,
+                expectedElapsed,
+                offSnap.playbackRate,
+                backend.currentResource?.isSingAlong == false
+            )
+        }.value
+
+        let swapSnapshots = recordedSnapshots.withLock { $0 }
+        XCTAssertFalse(swapSnapshots.contains { $0.playbackRate == 0 }, "Micro-crossfade must remain continuous without falling back to hard cut")
+        XCTAssertGreaterThanOrEqual(result.0, 45, "Exiting sing-along to 44.1kHz local file must complete micro-crossfade instead of aborting on pre_fade_drift")
+        XCTAssertEqual(result.1, result.2, accuracy: 0.05, "Post-swap clock must stay continuous without ~94ms jump")
+        XCTAssertGreaterThan(result.3, 0)
+        XCTAssertTrue(result.4)
+    }
+
+    func testHiRes96kHzLocalFileStartsImmediatelyAndReportsAccurateClockAfterPreRun() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let hiRes96 = try makeToneWAV(in: dir, name: "hires_96k.wav", seconds: 4.0, channels: 2, sampleRate: 96_000, amplitude: 0.5)
+
+        let metrics = try await Task { @PlaybackAudioActor () -> (Double, Double, Float) in
+            let graph = SharedAudioGraph()
+            defer { graph.stop() }
+            try graph.ensureEngineRunning()
+            let preFormat = graph.engine.manualRenderingFormat
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: preFormat, frameCapacity: 512)!
+            try graph.withEngineLock {
+                for _ in 0..<100 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+
+            let file = try AVAudioFile(forReading: hiRes96)
+            let node = try LocalFilePlaybackNode(file: file, graph: graph, volume: 1, initialPosition: 0.5)
+            try await Task.sleep(for: .milliseconds(40))
+            let startEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            node.play()
+            graph.stopOutput()
+
+            var peak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<4 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            peak = max(peak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let endEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let reported = node.engineTime ?? -1
+            let expected = 0.5 + Double(endEngineSample - startEngineSample) / 48_000.0
+            node.stopAndClean()
+            return (reported, expected, peak)
+        }.value
+
+        XCTAssertGreaterThan(metrics.2, 0.05, "96kHz Hi-Res local file must render non-zero audio immediately instead of sitting silent")
+        XCTAssertEqual(metrics.0, metrics.1, accuracy: 0.015, "96kHz local clock must advance accurately without negative playerTime stall")
+    }
+
+    func testStreamingDeckPauseExplicitPositionSurvivesZeroBufferedLead() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fourChannelURL = try makeToneWAV(in: dir, name: "hot_pause_4ch.wav", seconds: 4.0, channels: 4)
+
+        let result = try await Task { @PlaybackAudioActor () -> (Bool, Double, Double?) in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.stop(generation: 99, sequence: 99) }
+
+            let resource = PlaybackResource(
+                url: fourChannelURL,
+                quality: "exhigh",
+                songID: "hot-pause-4ch",
+                disablesAutoMix: true,
+                channelMix: .fourChannelSingAlong(initialVocalLevel: 0.5)
+            )
+            backend.load(resource: resource, next: nil, position: 0, generation: 1, sequence: 1)
+            backend.play(generation: 1, sequence: 2)
+            try await backend.player.waitUntilReady()
+            for _ in 0..<100 where (backend.player.enginePlaybackTime ?? 0) < 0.25 {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+
+            // Simulate spatial renderer auto-flush during hot pause: bufferedLeadSeconds drops to 0.
+            backend.graph.stopOutput()
+            let leadAfterFlush = backend.graph.bufferedLeadSeconds
+            let heldPosition = 0.12
+            backend.player.pause(at: heldPosition)
+            return (backend.player.localNode == nil, leadAfterFlush, backend.player.currentPlaybackTime)
+        }.value
+
+        XCTAssertTrue(result.0, "4-channel deck must exercise the streaming FFmpeg path (localNode == nil)")
+        XCTAssertEqual(result.1, 0, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(result.2), 0.12, accuracy: 0.001,
+                       "Explicit pause(at:) position must be preserved even after spatial output auto-flushes to 0 lead")
+    }
+
+    func testHeldOutputDoesNotExpireBufferedAudioAfterDecodeFailure() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // A truncated FLAC leaves several seconds of PCM in the same drain path as a failed transfer.
+        let wav = try makeToneWAV(in: dir, name: "tone.wav", seconds: 6)
+        let flac = dir.appendingPathComponent("tone.flac")
+        do {
+            let input = try AVAudioFile(forReading: wav)
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: input.processingFormat,
+                                                       frameCapacity: AVAudioFrameCount(input.length)))
+            try input.read(into: buffer)
+            let output = try AVAudioFile(forWriting: flac, settings: [
+                AVFormatIDKey: kAudioFormatFLAC, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 2,
+                AVEncoderBitDepthHintKey: 16
+            ])
+            try output.write(from: buffer)
+        }
+        let data = try Data(contentsOf: flac)
+        let url = dir.appendingPathComponent("truncated.ogg")
+        try data.prefix(data.count / 2).write(to: url)
+        XCTAssertThrowsError(try AVAudioFile(forReading: url))
+
+        try await Task { @PlaybackAudioActor in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.stop(generation: 99, sequence: 99) }
+            backend.load(resource: PlaybackResource(url: url), next: nil, position: 0, generation: 1, sequence: 1)
+            backend.play(generation: 1, sequence: 2)
+            try await backend.player.waitUntilReady()
+            for _ in 0..<100 where (backend.player.enginePlaybackTime ?? 0) < 0.15 {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertNil(backend.player.localNode)
+            backend.pause(generation: 1, sequence: 3)
+            for _ in 0..<100 where !backend.isHoldingPausedOutput {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let held = try XCTUnwrap(backend.heldPausePosition)
+            let seeks = backend.player.seekCount
+            // Longer than the 350 ms decoder stall timeout, shorter than the 3 s standby timeout.
+            try await Task.sleep(for: .milliseconds(650))
+            XCTAssertTrue(backend.isHoldingPausedOutput)
+            XCTAssertNil(backend.player.error)
+            backend.play(generation: 1, sequence: 4)
+            for _ in 0..<100 where (backend.player.currentPlaybackTime ?? 0) < held + 0.1 {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertGreaterThan(backend.player.currentPlaybackTime ?? 0, held + 0.09)
+            XCTAssertEqual(backend.player.seekCount, seeks)
+            for _ in 0..<500 where backend.player.error == nil {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertNotNil(backend.player.error, "The original error must still surface once PCM drains")
+        }.value
+    }
+
+    func testRouteLossDuringAutoFlushedHotPausePreservesAudiblePosition() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fourChannelURL = try makeToneWAV(in: dir, name: "route_loss_hot_pause_4ch.wav", seconds: 4.0, channels: 4)
+
+        let result = try await Task { @PlaybackAudioActor () -> (Bool, Double, Double?) in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.stop(generation: 99, sequence: 99) }
+
+            let resource = PlaybackResource(
+                url: fourChannelURL,
+                quality: "exhigh",
+                songID: "route-loss-hot-pause",
+                disablesAutoMix: true,
+                channelMix: .fourChannelSingAlong(initialVocalLevel: 0.5)
+            )
+            backend.load(resource: resource, next: nil, position: 0, generation: 1, sequence: 1)
+            backend.play(generation: 1, sequence: 2)
+            try await backend.player.waitUntilReady()
+            for _ in 0..<100 where (backend.player.enginePlaybackTime ?? 0) < 0.35 {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+
+            // Enter smooth hot pause so backend records heldPausePosition while keeping player active.
+            backend.pause(generation: 1, sequence: 3, immediate: false)
+            for _ in 0..<100 where !backend.isHoldingPausedOutput {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let heldPos = try XCTUnwrap(backend.heldPausePosition)
+
+            // Simulate spatial renderer auto-flush during hot pause (lead drops to 0), then headphone disconnect.
+            backend.graph.stopOutput()
+            backend.suppressPlaybackForUnavailableRoute()
+            for _ in 0..<60 where backend.isHoldingPausedOutput {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            return (backend.player.localNode == nil, heldPos, backend.player.currentPlaybackTime)
+        }.value
+
+        XCTAssertTrue(result.0)
+        XCTAssertEqual(try XCTUnwrap(result.2), result.1, accuracy: 0.01,
+                       "Route loss during auto-flushed hot pause must preserve the recorded audible pause position")
+    }
+
+    func test44100SeekDuringPlaybackStaysCalibratedWithoutForwardJump() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let song441 = try makeToneWAV(in: dir, name: "seek_441.wav", seconds: 8.0, channels: 2, sampleRate: 44_100, amplitude: 0.4)
+
+        let (reported, expected) = try await Task { @PlaybackAudioActor () -> (Double, Double) in
+            let graph = SharedAudioGraph()
+            defer { graph.stop() }
+            try graph.ensureEngineRunning()
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+            // Advance offline 48kHz engine ~10.6s (1000 slices) so an uncalibrated 44.1kHz playerTime
+            // would jump forward by ~0.94s on seek.
+            try graph.withEngineLock {
+                for _ in 0..<1000 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+
+            let file = try AVAudioFile(forReading: song441)
+            let node = try LocalFilePlaybackNode(file: file, graph: graph, volume: 1, initialPosition: 0.2)
+            node.play()
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<6 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            _ = node.engineTime
+
+            // Seek while actively playing -> scheduleFrom stops playerNode and must reset isPlayingState
+            // so startEngineAndNodeIfNeeded re-anchors manualStartEngineSample.
+            let seekStartEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            node.seek(to: 1.5)
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<8 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            let seekEndEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let reported = node.engineTime ?? -1
+            let expected = 1.5 + Double(seekEndEngineSample - seekStartEngineSample) / 48_000.0
+            node.stopAndClean()
+            return (reported, expected)
+        }.value
+
+        XCTAssertEqual(reported, expected, accuracy: 0.03,
+                       "Seeking a 44.1kHz local file during playback must stay calibrated without jumping forward")
+    }
+
+    func testSequential96kHzLocalFileNodeRendersImmediatelyAfterPrior96kHzNode() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first96 = try makeToneWAV(in: dir, name: "first_96k.wav", seconds: 4.0, channels: 2, sampleRate: 96_000, amplitude: 0.5)
+        let second96 = try makeToneWAV(in: dir, name: "second_96k.wav", seconds: 4.0, channels: 2, sampleRate: 96_000, amplitude: 0.5)
+
+        let metrics = try await Task { @PlaybackAudioActor () -> (Double, Double, Float) in
+            let graph = SharedAudioGraph()
+            defer { graph.stop() }
+            try graph.ensureEngineRunning()
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+
+            // Play first 96kHz node for ~1.1s (100 slices) so its own mixer bus advances at 96kHz.
+            let file1 = try AVAudioFile(forReading: first96)
+            let node1 = try LocalFilePlaybackNode(file: file1, graph: graph, volume: 1, initialPosition: 0)
+            node1.play()
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<100 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            _ = node1.engineTime
+            node1.stopAndClean()
+
+            // Attach and play a brand-new second 96kHz node on the same running engine.
+            // Without per-node bus clock isolation, node2 would inherit node1's 96kHz sample clock
+            // and sit completely silent for ~1.1s.
+            let file2 = try AVAudioFile(forReading: second96)
+            let node2 = try LocalFilePlaybackNode(file: file2, graph: graph, volume: 1, initialPosition: 0.2)
+            let startEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            node2.play()
+            graph.stopOutput()
+
+            var peak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<4 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            peak = max(peak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let endEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let reported = node2.engineTime ?? -1
+            let expected = 0.2 + Double(endEngineSample - startEngineSample) / 48_000.0
+            node2.stopAndClean()
+            return (reported, expected, peak)
+        }.value
+
+        XCTAssertGreaterThan(metrics.2, 0.05, "Second 96kHz Hi-Res node must render non-zero audio immediately on slice 1")
+        XCTAssertEqual(metrics.0, metrics.1, accuracy: 0.02, "Second 96kHz node clock must stay calibrated")
+    }
+
+    func testExitingSingAlong44100To44100LocalOriginalProducesAudioImmediatelyWithoutFakeProgress() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let acc441 = try makeToneWAV(in: dir, name: "sing_441_4ch.wav", seconds: 10.0, channels: 4, sampleRate: 44_100, amplitude: 0.45)
+        let orig441 = try makeToneWAV(in: dir, name: "orig_441_2ch.wav", seconds: 10.0, channels: 2, sampleRate: 44_100, amplitude: 0.5)
+
+        let metrics = try await Task { @PlaybackAudioActor () -> (Float, Double, Double, Bool) in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.shutdown() }
+
+            // Pre-run the offline 48kHz engine by ~32 seconds (3000 slices) so `currentEngineSample`
+            // (1,536,000) and `currentEngineSample * 44100/48000` (1,411,200) diverge by ~2.6 seconds,
+            // then play 44.1kHz sing-along so a 44.1kHz track is actively connected to `mainMixerNode`
+            // when exiting to the 44.1kHz local original.
+            try backend.graph.ensureEngineRunning()
+            let renderFormat = backend.graph.engine.manualRenderingFormat
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: renderFormat, frameCapacity: 512)!
+            try backend.graph.withEngineLock {
+                for _ in 0..<3000 {
+                    _ = try backend.graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+
+            let acc = PlaybackResource(
+                url: acc441,
+                quality: "exhigh",
+                songID: "exit-441-silent",
+                disablesAutoMix: true,
+                channelMix: .fourChannelSingAlong(initialVocalLevel: 0.3)
+            )
+            backend.load(resource: acc, next: nil, position: 1.0, generation: 1, sequence: 1)
+            backend.play(generation: 1, sequence: 2)
+            try await backend.player.waitUntilReady()
+            for _ in 0..<150 {
+                if backend.effectivePlaybackRate(at: backend.player.currentPlaybackTime) > 0 { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+
+            let preExitElapsed = backend.player.currentPlaybackTime ?? 1.0
+            let offSnap = try await backend.replaceResource(
+                resource: PlaybackResource(url: orig441, quality: "lossless", songID: "exit-441-silent"),
+                expectedGeneration: 1,
+                nextGeneration: 2,
+                sequence: 3,
+                fallbackElapsed: preExitElapsed,
+                fadesTransition: true,
+                onSwapped: { _ in true }
+            )
+
+            // Pause background pump and directly inspect rendered PCM from the newly promoted 44.1kHz local original.
+            backend.graph.stopOutput()
+            let beforeTime = backend.player.enginePlaybackTime ?? -1
+            var peak: Float = 0
+            try backend.graph.withEngineLock {
+                for _ in 0..<6 {
+                    _ = try backend.graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            peak = max(peak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let afterTime = backend.player.enginePlaybackTime ?? -1
+            return (peak, beforeTime, afterTime, backend.currentResource?.isSingAlong == false && offSnap.playbackRate > 0)
+        }.value
+
+        XCTAssertTrue(metrics.3, "Replacement must finish on the original track with active playback")
+        XCTAssertGreaterThan(metrics.0, 0.1,
+                             "44.1kHz local original must immediately output audible PCM after exiting 44.1kHz sing-along")
+        XCTAssertGreaterThan(metrics.2, metrics.1 + 0.04,
+                             "Original local track clock must genuinely advance across rendered slices")
+    }
+
+    func testFutureScheduledLocalNodeDoesNotReportFakeAdvanceBeforeStart() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let orig441 = try makeToneWAV(in: dir, name: "future_441.wav", seconds: 6.0, channels: 2, sampleRate: 44_100, amplitude: 0.5)
+
+        let (beforeStartTime, beforeStartPeak, afterStartTime, afterStartPeak) = try await Task { @PlaybackAudioActor () -> (Double, Float, Double, Float) in
+            let graph = SharedAudioGraph()
+            defer { graph.stop() }
+            try graph.ensureEngineRunning()
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+            let file = try AVAudioFile(forReading: orig441)
+            let node = try LocalFilePlaybackNode(file: file, graph: graph, volume: 1, initialPosition: 1.0)
+
+            // Establish spatial anchor so hostTime -> targetEngineSample maps ~0.5s into the future.
+            try graph.startOutputIfNeeded(didStartEngine: true)
+            for _ in 0..<80 {
+                if graph.hostTime(forEngineSampleTime: graph.withEngineLock { graph.engine.manualRenderingSampleTime }) != nil {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+
+            let currentSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let futureHostTime = try XCTUnwrap(graph.hostTime(forEngineSampleTime: currentSample + 24_000)) // +0.5s
+            node.play(atHostTime: futureHostTime)
+            graph.stopOutput()
+
+            // Render ~0.1s (10 slices) well before the +0.5s scheduled start: must stay silent AND report anchored 1.0s.
+            var earlyPeak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<10 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            earlyPeak = max(earlyPeak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let earlyTime = node.engineTime ?? -1
+
+            // Render past the +0.5s scheduled start (~0.55s more = 52 slices): must now output audio AND advance past 1.0s.
+            var latePeak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<52 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            latePeak = max(latePeak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let lateTime = node.engineTime ?? -1
+            node.stopAndClean()
+            return (earlyTime, earlyPeak, lateTime, latePeak)
+        }.value
+
+        XCTAssertLessThan(beforeStartPeak, 0.001, "Node must remain silent before its scheduled start time")
+        XCTAssertEqual(beforeStartTime, 1.0, accuracy: 0.001,
+                       "Node must not fabricate forward progress while playerTime.sampleTime < 0")
+        XCTAssertGreaterThan(afterStartPeak, 0.1, "Node must output audible PCM once scheduled start time passes")
+        XCTAssertGreaterThan(afterStartTime, 1.1, "Node clock must advance normally after audible start")
+    }
+
+    func testCrossfadeUsesRenderHeadSoShortCrossfadeStartsAtRenderOverlap() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let songA = try makeToneWAV(in: dir, name: "xfade_a.wav", seconds: 4.0, channels: 2, sampleRate: 48_000, amplitude: 0.4)
+        let songB = try makeToneWAV(in: dir, name: "xfade_b.wav", seconds: 4.0, channels: 2, sampleRate: 48_000, amplitude: 0.4)
+
+        let (startedFadeBeforeSpeakerWindow, outgoingVolumeNearEOF) = try await Task { @PlaybackAudioActor () -> (Bool, Float) in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.shutdown() }
+
+            backend.setCrossfadeEnabled(true, sequence: 1)
+            backend.setCrossfadeDuration(1.0, sequence: 2)
+            backend.load(
+                resource: PlaybackResource(url: songA, quality: "lossless", songID: "a"),
+                next: PlaybackResource(url: songB, quality: "lossless", songID: "b"),
+                position: 2.6,
+                generation: 1,
+                sequence: 3
+            )
+            backend.play(generation: 1, sequence: 4)
+            try await backend.player.waitUntilReady()
+
+            // Wait until the render head enters the final 1.0s overlap (>= 3.05s) while speaker time
+            // is still ~0.5s earlier (< 2.8s). `updateFade` must arm using render head time.
+            for _ in 0..<120 {
+                if (backend.player.enginePlaybackTime ?? 0) >= 3.05 { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let speakerTime = backend.player.currentPlaybackTime ?? 0
+            let renderTime = backend.player.enginePlaybackTime ?? 0
+            backend.updateFade(elapsed: speakerTime, duration: 4.0)
+            let armedEarly = backend.isCrossfading && speakerTime < 3.0 && renderTime >= 3.0
+
+            // Advance render head close to EOF (~3.9s) and verify outgoing volume is nearly faded out.
+            for _ in 0..<150 {
+                let enginePos = backend.player.enginePlaybackTime ?? 0
+                backend.updateFade(elapsed: backend.player.currentPlaybackTime, duration: 4.0)
+                if enginePos >= 3.85 { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            return (armedEarly, backend.player.volume)
+        }.value
+
+        XCTAssertTrue(startedFadeBeforeSpeakerWindow,
+                      "Crossfade must arm against render-head time instead of speaker-delayed currentPlaybackTime")
+        XCTAssertLessThan(outgoingVolumeNearEOF, 0.35,
+                          "Short 1s crossfade must nearly finish fading out before render head reaches EOF")
+    }
+
+    func testAutoMixToggleDuringPauseFadeNeverLeavesOutputVolumeZero() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let songA = try makeToneWAV(in: dir, name: "vol_a.wav", seconds: 4.0, channels: 2, sampleRate: 48_000, amplitude: 0.4)
+
+        let finalVolume = try await Task { @PlaybackAudioActor () -> Float in
+            let backend = PlaybackAudioBackend()
+            backend.bootstrap(onSnapshot: { _ in }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+            defer { backend.shutdown() }
+
+            backend.load(
+                resource: PlaybackResource(url: songA, quality: "lossless", songID: "vol-a"),
+                next: nil, position: 0, generation: 1, sequence: 1
+            )
+            backend.play(generation: 1, sequence: 2)
+            try await backend.player.waitUntilReady()
+            try await Task.sleep(for: .milliseconds(40))
+
+            // Start smooth pause fade, then toggle AutoMix during the 34ms fade window and resume.
+            backend.pause(generation: 1, sequence: 3)
+            backend.setAutoMixEnabled(true, sequence: 4)
+            backend.play(generation: 1, sequence: 5)
+            try await Task.sleep(for: .milliseconds(60))
+            return backend.graph.outputVolume
+        }.value
+
+        XCTAssertGreaterThanOrEqual(finalVolume, 0.99,
+                                    "Resuming after toggling AutoMix during pause fade must restore full outputVolume")
+    }
+
+    func test44100AutoMixFutureStartOnRunningEngineDoesNotJumpClockAhead() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let trackA = try makeToneWAV(in: dir, name: "am_future_a_441.wav", seconds: 40.0, channels: 2, sampleRate: 44_100, amplitude: 0.4)
+        let trackB = try makeToneWAV(in: dir, name: "am_future_b_441.wav", seconds: 10.0, channels: 2, sampleRate: 44_100, amplitude: 0.5)
+
+        let (beforeStartTime, beforeStartPeak, afterStartTime, afterStartPeak) = try await Task { @PlaybackAudioActor () -> (Double, Float, Double, Float) in
+            let graph = SharedAudioGraph()
+            graph.autoMixEnabled = true
+            defer { graph.stop() }
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+
+            // Advance the 48kHz manual rendering engine ~32 seconds with an active 44.1kHz AutoMix track on slot 0,
+            // so `currentEngineSample` (~1.54M) and `scaledCurrent` (~1.41M) diverge by ~2.9 seconds.
+            let fileA = try AVAudioFile(forReading: trackA)
+            let nodeA = try LocalFilePlaybackNode(file: fileA, graph: graph, volume: 1, initialPosition: 0)
+            nodeA.play()
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<3000 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            // Silence slot 0 and flush mixer/limiter tail so peak measurements reflect slot 1 cleanly.
+            nodeA.volume = 0
+            nodeA.pause()
+            try graph.withEngineLock {
+                for _ in 0..<12 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+
+            // Establish spatial anchor so hostTime -> targetEngineSample maps +0.5s into the future.
+            try graph.startOutputIfNeeded(didStartEngine: false)
+            for _ in 0..<80 {
+                if graph.hostTime(forEngineSampleTime: graph.withEngineLock { graph.engine.manualRenderingSampleTime }) != nil {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+
+            let fileB = try AVAudioFile(forReading: trackB)
+            let nodeB = try LocalFilePlaybackNode(file: fileB, graph: graph, volume: 1, initialPosition: 0.48)
+            let currentSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let futureHostTime = try XCTUnwrap(graph.hostTime(forEngineSampleTime: currentSample + 24_000)) // +0.5s
+            nodeB.play(atHostTime: futureHostTime)
+            graph.stopOutput()
+
+            // Render ~0.1s (10 slices) well before +0.5s: must remain silent and stay near 0.48s (not +2.9s ahead).
+            var earlyPeak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<10 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            earlyPeak = max(earlyPeak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let earlyTime = nodeB.engineTime ?? -1
+
+            // Render past +0.5s (~0.55s more = 52 slices): must output audio and report ~0.63s (not +3.5s).
+            var latePeak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<52 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            latePeak = max(latePeak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let lateTime = nodeB.engineTime ?? -1
+            nodeB.stopAndClean()
+            nodeA.stopAndClean()
+            return (earlyTime, earlyPeak, lateTime, latePeak)
+        }.value
+
+        XCTAssertLessThan(beforeStartPeak, 0.02,
+                          "44.1kHz AutoMix incoming track must stay silent before its scheduled future start time")
+        XCTAssertEqual(beforeStartTime, 0.48, accuracy: 0.01,
+                       "44.1kHz AutoMix incoming track must not jump seconds ahead on an active 48kHz engine")
+        XCTAssertGreaterThan(afterStartPeak, 0.05,
+                             "44.1kHz AutoMix incoming track must output audio once its scheduled start passes")
+        XCTAssertEqual(afterStartTime, 0.64, accuracy: 0.15,
+                       "44.1kHz AutoMix incoming track clock must stay aligned with actual audio after scheduled start")
+    }
+
+    func test44100SeekAfterAutoMixPitchStretchRendersImmediatelyWithoutClockDesync() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let song441 = try makeToneWAV(in: dir, name: "am_seek_441.wav", seconds: 30.0, channels: 2, sampleRate: 44_100, amplitude: 0.45)
+
+        let (reported, expected, peak) = try await Task { @PlaybackAudioActor () -> (Double, Double, Float) in
+            let graph = SharedAudioGraph()
+            graph.autoMixEnabled = true
+            defer { graph.stop() }
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+
+            let file = try AVAudioFile(forReading: song441)
+            let node = try LocalFilePlaybackNode(file: file, graph: graph, volume: 1, initialPosition: 0)
+            let effects = try XCTUnwrap(node.effects)
+
+            // Simulate a 14-second tempo-stretched AutoMix transition (pitch.rate = 0.85 -> 1.0)
+            // followed by AutoMix promotion reset (pitch.rate = 1, pitch.bypass = true).
+            let plan = AutoMixTransitionPlan(
+                kind: .smart,
+                outgoingStartTime: 10,
+                incomingStartTime: 0,
+                duration: 14,
+                outgoingEndPlaybackRate: 1.0,
+                incomingStartPlaybackRate: 0.85,
+                outgoingEndGainScale: 1,
+                incomingStartGainScale: 1,
+                styleID: .bassSwap,
+                inStartDelay: 0,
+                beatSeconds: 0.5,
+                echoDelaySeconds: 0.375
+            )
+            effects.prepareForTransition(plan, deck: .incoming)
+            effects.apply(plan, deck: .incoming, progress: 0.5)
+            node.play()
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<1300 { // ~13.9s at rate 0.85 -> accumulates ~2.1s pitch clock drift
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            effects.reset()
+            try graph.withEngineLock {
+                for _ in 0..<50 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            _ = node.engineTime
+
+            // Now seek (e.g., tapping a lyric line after AutoMix promoted the track).
+            let seekStartEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            node.seek(to: 5.0)
+            graph.stopOutput()
+
+            var peak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<12 { // ~128ms
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            peak = max(peak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let seekEndEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let reported = node.engineTime ?? -1
+            let expected = 5.0 + Double(seekEndEngineSample - seekStartEngineSample) / 48_000.0
+            node.stopAndClean()
+            return (reported, expected, peak)
+        }.value
+
+        XCTAssertGreaterThan(peak, 0.05,
+                             "Seeking a 44.1kHz track after AutoMix pitch stretching must output audio immediately instead of stalling in silence")
+        XCTAssertEqual(reported, expected, accuracy: 0.04,
+                       "Seeking a 44.1kHz track after AutoMix pitch stretching must stay synced to the target position without lyrics/clock drift")
+    }
+
+    func testReusedAutoMixSlotAfterPitchStretchDoesNotDriftNextTrack() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let song1 = try makeToneWAV(in: dir, name: "am_reuse_1.wav", seconds: 25.0, channels: 2, sampleRate: 44_100, amplitude: 0.45)
+        let song2 = try makeToneWAV(in: dir, name: "am_reuse_2.wav", seconds: 25.0, channels: 2, sampleRate: 44_100, amplitude: 0.45)
+
+        let (reported, expected, peak) = try await Task { @PlaybackAudioActor () -> (Double, Double, Float) in
+            let graph = SharedAudioGraph()
+            graph.autoMixEnabled = true
+            defer { graph.stop() }
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+
+            // Song 1 uses slot 0 with pitch.rate = 0.85 for ~14s, then releases the slot.
+            let file1 = try AVAudioFile(forReading: song1)
+            let node1 = try LocalFilePlaybackNode(file: file1, graph: graph, volume: 1, initialPosition: 0)
+            let effects1 = try XCTUnwrap(node1.effects)
+            let plan = AutoMixTransitionPlan(
+                kind: .smart,
+                outgoingStartTime: 10,
+                incomingStartTime: 0,
+                duration: 14,
+                outgoingEndPlaybackRate: 1.0,
+                incomingStartPlaybackRate: 0.85,
+                outgoingEndGainScale: 1,
+                incomingStartGainScale: 1,
+                styleID: .bassSwap,
+                inStartDelay: 0,
+                beatSeconds: 0.5,
+                echoDelaySeconds: 0.375
+            )
+            effects1.prepareForTransition(plan, deck: .incoming)
+            effects1.apply(plan, deck: .incoming, progress: 0.5)
+            node1.play()
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<1300 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            node1.stopAndClean()
+
+            // Song 2 reuses slot 0 and starts playing from 2.0s.
+            let file2 = try AVAudioFile(forReading: song2)
+            let node2 = try LocalFilePlaybackNode(file: file2, graph: graph, volume: 1, initialPosition: 2.0)
+            let startEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            node2.play()
+            graph.stopOutput()
+
+            var peak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<12 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            peak = max(peak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let endEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let reported = node2.engineTime ?? -1
+            let expected = 2.0 + Double(endEngineSample - startEngineSample) / 48_000.0
+            node2.stopAndClean()
+            return (reported, expected, peak)
+        }.value
+
+        XCTAssertGreaterThan(peak, 0.05,
+                             "A new 44.1kHz track reusing a pitch-stretched AutoMix slot must render audio immediately")
+        XCTAssertEqual(reported, expected, accuracy: 0.04,
+                       "A new 44.1kHz track reusing a pitch-stretched AutoMix slot must not inherit prior pitch clock drift")
+    }
+
+    func test44100SeekAfterFastAutoMixPitchStretchRendersImmediatelyWithoutSilence() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let song441 = try makeToneWAV(in: dir, name: "am_seek_fast_441.wav", seconds: 30.0, channels: 2, sampleRate: 44_100, amplitude: 0.45)
+
+        let (reported, expected, peak) = try await Task { @PlaybackAudioActor () -> (Double, Double, Float) in
+            let graph = SharedAudioGraph()
+            graph.autoMixEnabled = true
+            defer { graph.stop() }
+            let renderBuf = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+
+            let file = try AVAudioFile(forReading: song441)
+            let node = try LocalFilePlaybackNode(file: file, graph: graph, volume: 1, initialPosition: 0)
+            let effects = try XCTUnwrap(node.effects)
+
+            // Speed-up AutoMix (pitch.rate = 1.15) pushes pre-reset lastRenderTime ahead of engineSample.
+            let plan = AutoMixTransitionPlan(
+                kind: .smart,
+                outgoingStartTime: 10,
+                incomingStartTime: 0,
+                duration: 14,
+                outgoingEndPlaybackRate: 1.0,
+                incomingStartPlaybackRate: 1.15,
+                outgoingEndGainScale: 1,
+                incomingStartGainScale: 1,
+                styleID: .bassSwap,
+                inStartDelay: 0,
+                beatSeconds: 0.5,
+                echoDelaySeconds: 0.375
+            )
+            effects.prepareForTransition(plan, deck: .incoming)
+            effects.apply(plan, deck: .incoming, progress: 0.5)
+            node.play()
+            graph.stopOutput()
+            try graph.withEngineLock {
+                for _ in 0..<1300 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            effects.reset()
+            try graph.withEngineLock {
+                for _ in 0..<50 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                }
+            }
+            _ = node.engineTime
+
+            let seekStartEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            node.seek(to: 5.0)
+            graph.stopOutput()
+
+            var peak: Float = 0
+            try graph.withEngineLock {
+                for _ in 0..<12 {
+                    _ = try graph.engine.renderOffline(512, to: renderBuf)
+                    if let ch0 = renderBuf.floatChannelData?[0] {
+                        for i in 0..<Int(renderBuf.frameLength) {
+                            peak = max(peak, abs(ch0[i]))
+                        }
+                    }
+                }
+            }
+            let seekEndEngineSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+            let reported = node.engineTime ?? -1
+            let expected = 5.0 + Double(seekEndEngineSample - seekStartEngineSample) / 48_000.0
+            node.stopAndClean()
+            return (reported, expected, peak)
+        }.value
+
+        XCTAssertGreaterThan(peak, 0.05,
+                             "Seeking a 44.1kHz track after a fast (rate > 1) AutoMix must render immediately without stalling on stale lastRenderTime")
+        XCTAssertEqual(reported, expected, accuracy: 0.04,
+                       "Seeking a 44.1kHz track after a fast (rate > 1) AutoMix must keep lyrics/clock synced to the target position")
+    }
+}
+
+extension SpatialAudioOutputTests {
+    func testOnlineStandbyRendersAfterRoutePause() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for rate: UInt32 in [44_100, 96_000, 48_000] {
+            for startPlaybackRate in [1.0, 1.08] {
+                let url = try makeToneWAV(in: dir, name: "incoming-\(rate)-\(startPlaybackRate).wav", seconds: 8, sampleRate: rate)
+                let (server, base) = try await serveAudio(url)
+                defer { server.cancel() }
+                let result = try await Task { @PlaybackAudioActor () -> (Float, Float, Double) in
+                    let graph = SharedAudioGraph()
+                    graph.autoMixEnabled = true
+                    let incoming = StreamingPlaybackDeck(graph: graph)
+                    defer { incoming.clear(); graph.stop() }
+                    let buffer = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+                    incoming.volume = 0
+                    incoming.load(url: base.appendingPathComponent("incoming.wav"))
+                    try await incoming.waitUntilReady()
+                    let lease = AutoMixFileLease(url: url, version: "v", analysisDirectory: dir,
+                                                 access: AutoMixFileAccess(), release: {})
+                    try graph.ensureEngineRunning()
+                    try graph.withEngineLock {
+                        for _ in 0..<500 { _ = try graph.engine.renderOffline(512, to: buffer) }
+                    }
+                    try incoming.stageAutoMixFile(lease, at: 1)
+                    try graph.withEngineLock {
+                        for _ in 0..<3000 { _ = try graph.engine.renderOffline(512, to: buffer) }
+                    }
+                    incoming.pause()
+                    graph.pause()
+                    try graph.startIfNeeded()
+                    for _ in 0..<80 {
+                        if graph.lastRenderHostTime != nil { break }
+                        try await Task.sleep(for: .milliseconds(10))
+                    }
+                    let plan = AutoMixTransitionPlan(
+                        kind: .smart,
+                        outgoingStartTime: 10,
+                        incomingStartTime: 1,
+                        duration: 6,
+                        outgoingEndPlaybackRate: 1.0,
+                        incomingStartPlaybackRate: startPlaybackRate,
+                        outgoingEndGainScale: 1,
+                        incomingStartGainScale: 1,
+                        styleID: .bassSwap,
+                        inStartDelay: 0,
+                        beatSeconds: 0.5,
+                        echoDelaySeconds: 0
+                    )
+                    incoming.effects?.prepareForTransition(plan, deck: .incoming)
+                    incoming.effects?.apply(plan, deck: .incoming, progress: 0.5)
+                    let current = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+                    let start = try XCTUnwrap(graph.hostTime(forEngineSampleTime: current + 24_000))
+                    incoming.volume = 1
+                    XCTAssertTrue(incoming.scheduleStagedAutoMixFile(at: start))
+                    graph.stopOutput()
+                    var handoffPeak: Float = 0
+                    try graph.withEngineLock {
+                        for n in 0..<70 {
+                            _ = try graph.engine.renderOffline(512, to: buffer)
+                            if n > 53, let ch = buffer.floatChannelData?[0] {
+                                for i in 0..<Int(buffer.frameLength) { handoffPeak = max(handoffPeak, abs(ch[i])) }
+                            }
+                        }
+                    }
+                    let handoffTime = incoming.enginePlaybackTime ?? -1
+                    incoming.effects?.apply(plan, deck: .incoming, progress: 1)
+                    incoming.commitStagedAutoMixFile()
+                    var postCommitPeak: Float = 0
+                    try graph.withEngineLock {
+                        for _ in 0..<16 {
+                            _ = try graph.engine.renderOffline(512, to: buffer)
+                            if let ch = buffer.floatChannelData?[0] {
+                                for i in 0..<Int(buffer.frameLength) { postCommitPeak = max(postCommitPeak, abs(ch[i])) }
+                            }
+                        }
+                    }
+                    return (handoffPeak, postCommitPeak, handoffTime)
+                }.value
+                XCTAssertGreaterThan(result.0, 0.05, "No audio after scheduled handoff at \(rate) Hz (rate \(startPlaybackRate))")
+                XCTAssertGreaterThan(result.1, 0.05, "No audio after committing staged AutoMix file at \(rate) Hz (rate \(startPlaybackRate))")
+                let expectedElapsed = 1.0 + 0.246 * startPlaybackRate
+                XCTAssertEqual(result.2, expectedElapsed, accuracy: 0.12, "Unexpected playback clock at \(rate) Hz (rate \(startPlaybackRate))")
+            }
+        }
+    }
+
+    func testLocalStandbyRendersAfterLongPreload() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for rate: UInt32 in [44_100, 96_000, 48_000] {
+            for scheduledFuture in [true, false] {
+                let url = try makeToneWAV(in: dir, name: "local-standby-\(rate)-\(scheduledFuture).wav", seconds: 8, sampleRate: rate)
+                let result = try await Task { @PlaybackAudioActor () -> (Float, Double, Double) in
+                    let graph = SharedAudioGraph()
+                    graph.autoMixEnabled = true
+                    let incoming = StreamingPlaybackDeck(graph: graph)
+                    defer { incoming.clear(); graph.stop() }
+                    let buffer = AVAudioPCMBuffer(pcmFormat: graph.engine.manualRenderingFormat, frameCapacity: 512)!
+                    try graph.ensureEngineRunning()
+                    try graph.withEngineLock {
+                        for _ in 0..<500 { _ = try graph.engine.renderOffline(512, to: buffer) }
+                    }
+                    incoming.volume = 1
+                    incoming.load(url: url, position: 1)
+                    try await incoming.waitUntilReady()
+                    try graph.withEngineLock {
+                        for _ in 0..<3000 { _ = try graph.engine.renderOffline(512, to: buffer) }
+                    }
+                    if scheduledFuture {
+                        try graph.startIfNeeded()
+                        for _ in 0..<80 {
+                            if graph.lastRenderHostTime != nil { break }
+                            try await Task.sleep(for: .milliseconds(10))
+                        }
+                        let current = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+                        let start = try XCTUnwrap(graph.hostTime(forEngineSampleTime: current + 24_000))
+                        let resolvedStartSample = try XCTUnwrap(graph.engineSampleTime(forHostTime: start))
+                        incoming.play(atHostTime: start)
+                        graph.stopOutput()
+                        var peak: Float = 0
+                        try graph.withEngineLock {
+                            for n in 0..<70 {
+                                _ = try graph.engine.renderOffline(512, to: buffer)
+                                if n > 53, let ch = buffer.floatChannelData?[0] {
+                                    for i in 0..<Int(buffer.frameLength) { peak = max(peak, abs(ch[i])) }
+                                }
+                            }
+                        }
+                        let endSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+                        let expected = 1.0 + Double(endSample - resolvedStartSample) / 48_000.0
+                        return (peak, incoming.enginePlaybackTime ?? -1, expected)
+                    } else {
+                        let startSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+                        incoming.play()
+                        graph.stopOutput()
+                        var peak: Float = 0
+                        try graph.withEngineLock {
+                            for _ in 0..<24 {
+                                _ = try graph.engine.renderOffline(512, to: buffer)
+                                if let ch = buffer.floatChannelData?[0] {
+                                    for i in 0..<Int(buffer.frameLength) { peak = max(peak, abs(ch[i])) }
+                                }
+                            }
+                        }
+                        let endSample = graph.withEngineLock { graph.engine.manualRenderingSampleTime }
+                        let expected = 1.0 + Double(endSample - startSample) / 48_000.0
+                        return (peak, incoming.enginePlaybackTime ?? -1, expected)
+                    }
+                }.value
+                XCTAssertGreaterThan(result.0, 0.05, "No audio after local standby handoff at \(rate) Hz (future=\(scheduledFuture))")
+                XCTAssertEqual(result.1, result.2, accuracy: 0.1, "Unexpected local standby playback clock at \(rate) Hz (future=\(scheduledFuture))")
+            }
+        }
+    }
+
+    func testExitingSingAlongWithAutoMixEnabledCrossfadesWithoutPreFadeDrift() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for rate: UInt32 in [44_100, 48_000, 96_000] {
+            let origURL = try makeToneWAV(in: dir, name: "am_sing_orig_\(rate).wav", seconds: 10.0, channels: 2, sampleRate: rate)
+            let accURL = try makeToneWAV(in: dir, name: "am_sing_acc_\(rate).wav", seconds: 10.0, channels: 4, sampleRate: rate)
+            let (server, base) = try await serveAudio(accURL)
+            defer { server.cancel() }
+
+            let recordedSnapshots = Mutex<[PlaybackBackendSnapshot]>([])
+            let result = try await Task { @PlaybackAudioActor () -> (PlaybackAudioBackend.ReplacementAbortReason, Double, Double, Double, Bool) in
+                let graph = SharedAudioGraph()
+                graph.autoMixEnabled = true
+                let backend = PlaybackAudioBackend(graph: graph)
+                backend.bootstrap(onSnapshot: { snapshot in
+                    recordedSnapshots.withLock { $0.append(snapshot) }
+                }, onAdvanced: { _, _, _ in }, onFinished: { _, _ in })
+                defer { backend.shutdown() }
+
+                let original = PlaybackResource(url: origURL, quality: "lossless", songID: "am-sing-\(rate)")
+                backend.load(resource: original, next: nil, position: 1.0, generation: 1, sequence: 1)
+                backend.play(generation: 1, sequence: 2)
+                try await backend.player.waitUntilReady()
+                for _ in 0..<150 {
+                    if backend.effectivePlaybackRate(at: backend.player.currentPlaybackTime) > 0 { break }
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+
+                // Enter sing-along (online 4-channel stream) with AutoMix enabled
+                let acc = PlaybackResource(
+                    url: base.appendingPathComponent("acc.wav"),
+                    quality: "exhigh",
+                    songID: "am-sing-\(rate)",
+                    disablesAutoMix: true,
+                    channelMix: .fourChannelSingAlong(initialVocalLevel: 0.35)
+                )
+                let preEnter = try XCTUnwrap(backend.player.currentPlaybackTime)
+                _ = try await backend.replaceResource(
+                    resource: acc,
+                    expectedGeneration: 1,
+                    nextGeneration: 2,
+                    sequence: 3,
+                    fallbackElapsed: preEnter,
+                    fadesTransition: true,
+                    onSwapped: { _ in true }
+                )
+
+                // Exit sing-along back to cached local original file with AutoMix enabled
+                recordedSnapshots.withLock { $0.removeAll() }
+                let preExitElapsed = try XCTUnwrap(backend.player.currentPlaybackTime)
+                let preExitUptime = ProcessInfo.processInfo.systemUptime
+                let offSnap = try await backend.replaceResource(
+                    resource: original,
+                    expectedGeneration: 2,
+                    nextGeneration: 3,
+                    sequence: 4,
+                    fallbackElapsed: preExitElapsed,
+                    fadesTransition: true,
+                    onSwapped: { _ in true }
+                )
+                let expectedElapsed = preExitElapsed + (offSnap.hostTimestamp - preExitUptime)
+                return (
+                    backend.lastReplacementAbortReason,
+                    offSnap.elapsed ?? -1,
+                    expectedElapsed,
+                    offSnap.playbackRate,
+                    backend.currentResource?.isSingAlong == false
+                )
+            }.value
+
+            let swapSnapshots = recordedSnapshots.withLock { $0 }
+            XCTAssertEqual(result.0, .none, "Exiting sing-along at \(rate) Hz with AutoMix enabled must not abort crossfade")
+            XCTAssertFalse(swapSnapshots.contains { $0.playbackRate == 0 },
+                           "Exiting sing-along at \(rate) Hz with AutoMix enabled must keep continuous playback without stopping output")
+            XCTAssertEqual(result.1, result.2, accuracy: 0.05,
+                           "Exiting sing-along at \(rate) Hz with AutoMix enabled must keep clock continuous without jump")
+            XCTAssertGreaterThan(result.3, 0)
+            XCTAssertTrue(result.4)
+        }
+    }
+}

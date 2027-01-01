@@ -41,8 +41,8 @@ struct MusicQualitySettingsPage: View {
                         .accessibilityIdentifier("playback.songTransitionStyle")
                         if model.songTransitionStyle == .autoMix {
                             Picker("对拍门槛", selection: $model.autoMixThreshold) {
-                                Text("标准（0.42）").tag(AutoMixThreshold.standard)
-                                Text("宽松（0.20）").tag(AutoMixThreshold.relaxed)
+                                Text("标准").tag(AutoMixThreshold.standard)
+                                Text("宽松").tag(AutoMixThreshold.relaxed)
                             }
                             .accessibilityIdentifier("playback.autoMixThreshold")
                         } else {
@@ -71,6 +71,19 @@ struct MusicQualitySettingsPage: View {
                     }
                 } footer: {
                     Text(Self.transitionFooter(for: model))
+                }
+                Section {
+                    Picker("推荐方式", selection: $model.autoplayMode) {
+                        ForEach(AutoplayMode.allCases, id: \.self) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.navigationLink)
+                    .accessibilityIdentifier("playback.autoplayMode")
+                } header: {
+                    Text("自动连播")
+                } footer: {
+                    Text(model.autoplayMode.explanation)
                 }
             }
             Section {
@@ -102,6 +115,7 @@ struct MusicQualitySettingsPage: View {
     static func actualQuality(for model: NowPlayingModel?) -> String {
         guard let model, model.hasCurrent else { return "未在播放歌曲" }
         if model.displaysDownloadedQuality() {
+            if let quality = LxMusicQuality.parse(model.actualQuality) { return "已下载（\(quality.title)）" }
             if let format = model.loadedAudioFileFormat { return "已下载（\(format)）" }
             return "已下载"
         }

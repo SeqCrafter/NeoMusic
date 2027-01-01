@@ -2,7 +2,7 @@ name: NeoMusic
 options:
   bundleIdPrefix: com.elsterlee
   deploymentTarget:
-    iOS: "27.0"
+    iOS: "26.0"
   xcodeVersion: "27.0"
   developmentLanguage: zh-Hans
 configFiles:
@@ -14,7 +14,7 @@ settings:
 packages:
   FrontAM:
     url: https://github.com/Fab1e2000/FrontAM.git
-    from: "0.4.10"
+    from: "0.5.1"
   FFmpegAudio:
     path: Packages/FFmpegAudio
   AudioTags:
@@ -125,6 +125,18 @@ targets:
       base:
         GENERATE_INFOPLIST_FILE: YES
         TARGETED_DEVICE_FAMILY: "1,2"
+  NeoMusicUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: NeoMusicUITests
+    dependencies:
+      - target: NeoMusic
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: NeoMusic
+        TARGETED_DEVICE_FAMILY: "1,2"
 
 schemes:
   NeoMusic:
@@ -135,6 +147,7 @@ schemes:
       language: zh-Hans
       targets:
         - NeoMusicTests
+        - NeoMusicUITests
     run:
       config: Debug
     archive:

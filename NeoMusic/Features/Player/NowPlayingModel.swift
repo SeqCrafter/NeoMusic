@@ -91,7 +91,15 @@ final class NowPlayingModel {
     var playbackToken: PlaybackToken {
         PlaybackToken(queue: queueGeneration, playback: playbackGeneration, intent: playbackIntent)
     }
-    var currentIndex: Int { didSet { updateRemoteCommandAvailability(); if !applyingState { onWidgetStateChange?() } } }
+    var currentIndex: Int {
+        didSet {
+            updateRemoteCommandAvailability()
+            if !applyingState {
+                onWidgetStateChange?()
+                probeCurrentTrackSingAlongAvailabilityIfNeeded()
+            }
+        }
+    }
     var originalOrder: [UUID] = []
     var applyingState = false
     var isPlaying: Bool { didSet { if !applyingState, oldValue != isPlaying { onWidgetStateChange?() } } }
@@ -129,6 +137,7 @@ final class NowPlayingModel {
         didSet {
             if !applyingState {
                 if repeatMode != .off { stopAutomaticContinuation() }
+                else if oldValue != .off { resumePreferredAutoplay() }
                 if isRoamingContinuation, repeatMode == .all {
                     repeatMode = .off
                     return
@@ -147,7 +156,7 @@ final class NowPlayingModel {
         didSet {
             guard !applyingState, oldValue != isShuffled, hasCurrent else { return }
             if isShuffled {
-                let allIDs = entryIDs + suspended.map(\.id)
+                let allIDs = entryIDs
                 let activeSet = Set(allIDs)
                 var merged = originalOrder.filter { activeSet.contains($0) }
                 let existing = Set(merged)
@@ -158,18 +167,12 @@ final class NowPlayingModel {
             }
             let start = currentIndex + 1
             let order = Dictionary(originalOrder.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { a, _ in a })
-            if isShuffled {
-                suspended.shuffle()
-                if start < occurrences.count {
-                    occurrences[start...].shuffle()
-                }
-            } else {
-                func precedes(_ lhs: QueueOccurrence, _ rhs: QueueOccurrence) -> Bool {
-                    order[lhs.id, default: Int.max] < order[rhs.id, default: Int.max]
-                }
-                suspended.sort(by: precedes)
-                if start < occurrences.count {
-                    occurrences[start...].sort(by: precedes)
+            let boundary = autoplayStartIndex
+            for range in [start..<boundary, boundary..<occurrences.endIndex] where range.count > 1 {
+                if isShuffled {
+                    occurrences[range].shuffle()
+                } else {
+                    occurrences[range].sort { order[$0.id, default: Int.max] < order[$1.id, default: Int.max] }
                 }
             }
             prepareNext()
@@ -223,19 +226,38 @@ final class NowPlayingModel {
     var queueContinues: Bool { continuation != nil }
     var replenishQueue: ((_ continuation: PlaybackQueueContinuation, _ shouldAdvance: Bool, _ playbackEnded: Bool) -> Void)?
     var recommendationOwner: ((LibrarySongItem) -> String?)?
-    var fetchRecommendations: (@MainActor (LibrarySongItem) async throws -> [LibrarySongItem])?
+    var autoplayPreferred = false {
+        didSet { defaults.set(autoplayPreferred, forKey: AppDefaultsKey.autoplayEnabled) }
+    }
+    var autoplayMode: AutoplayMode = .similarSongs {
+        didSet {
+            guard oldValue != autoplayMode else { return }
+            defaults.set(autoplayMode.rawValue, forKey: AppDefaultsKey.autoplayMode)
+            refreshAutoplayMode()
+        }
+    }
+    var canRequestHeartRecommendations: () -> Bool = { true }
+    var fetchRecommendations: (@MainActor (AutoplayRequest) async throws -> [LibrarySongItem])?
     var onRecommendationsQueued: (() -> Void)?
     @ObservationIgnored var onRecommendationUnavailable: (() -> Void)?
     var recommendationsOffline: () -> Bool = { LibraryNetworkAccess.isOffline }
     var canAutomaticallyContinue: Bool {
         isAutomaticContinuationEnabled || (hasCurrent && !isRoamingContinuation && !recommendationsOffline()
+            && (autoplayMode != .heart || canRequestHeartRecommendations())
             && recommendationOwner?(current) != nil)
     }
     var pendingRecommendation: PlaybackQueueContinuation? { didSet { updateRemoteCommandAvailability() } }
     var isAutomaticContinuationEnabled: Bool { pendingRecommendation != nil || continuation?.kind == .recommendations }
     var isRoamingContinuation: Bool { continuation?.isRoaming == true && !isAutomaticContinuationEnabled }
     var hasRecommendationBatch = false
-    var suspended: [QueueOccurrence] = [] { didSet { cachedQueueContent = nil } }
+    // Played recommendations become ordinary history. Only the pending suffix belongs to autoplay.
+    var autoplayStartIndex: Int {
+        var index = occurrences.endIndex
+        while index > currentIndex + 1, recommendedEntries.contains(occurrences[index - 1].id) {
+            index -= 1
+        }
+        return index
+    }
     var recommendedEntries = Set<UUID>()
     @ObservationIgnored var recommendationTask: Task<Void, Never>?
     var advanceAfterRecommendations: UUID?
@@ -284,20 +306,28 @@ final class NowPlayingModel {
 
     static let unifiedPlaybackErrorMessage = "暂时无法播放此歌曲，请稍后重试。"
     static let defaultPlaybackRetryDelays: [Duration] = [.milliseconds(350), .milliseconds(800)]
+    static let defaultPlaybackRetryStabilityDuration: TimeInterval = 3.0
 
     @ObservationIgnored let defaults: UserDefaults
 
     init(queue: [LibrarySongItem], currentIndex: Int, isPlaying: Bool = true, elapsed: Double = 1,
          defaults: UserDefaults = .standard,
          playbackRetryDelays: [Duration] = NowPlayingModel.defaultPlaybackRetryDelays,
+         playbackRetryStabilityDuration: TimeInterval = NowPlayingModel.defaultPlaybackRetryStabilityDuration,
          makeAudioEngine: @escaping @MainActor () -> LocalPlaybackEngine = { LocalPlaybackEngine() }) {
         self.defaults = defaults
-        self.occurrences = queue.map { QueueOccurrence($0) }
+        let initialEntries = queue.map { QueueOccurrence($0) }
+        self.occurrences = initialEntries
+        self.originalOrder = initialEntries.map(\.id)
         self.currentIndex = min(max(0, currentIndex), max(0, queue.count - 1))
         self.isPlaying = isPlaying
         self.storedElapsed = elapsed
         self.playbackRetryDelays = playbackRetryDelays
+        self.playbackRetryStabilityDuration = max(0, playbackRetryStabilityDuration)
         self.makeAudioEngine = makeAudioEngine
+        self._autoplayPreferred = defaults.bool(forKey: AppDefaultsKey.autoplayEnabled)
+        if self._autoplayPreferred { self._repeatMode = .off }
+        self._autoplayMode = AutoplayMode(rawValue: defaults.string(forKey: AppDefaultsKey.autoplayMode) ?? "") ?? .similarSongs
         self._autoMixThreshold = AutoMixThreshold(rawValue: defaults.string(forKey: AppDefaultsKey.autoMixThreshold) ?? "") ?? .standard
         self._songTransitionStyle = SongTransitionStyle(rawValue: defaults.string(forKey: AppDefaultsKey.songTransitionStyle) ?? "") ?? .autoMix
         if defaults.object(forKey: AppDefaultsKey.songTransitionEnabled) != nil {
@@ -458,6 +488,7 @@ final class NowPlayingModel {
         isPlaying.toggle()
         AppLogger.playback.notice("action.playback.toggle playing=\(self.isPlaying) track=\(Self.diagnosticTrackTag(self.current), privacy: .public)")
         if isPlaying {
+            resumePreferredAutoplay()
             if loadedEntry == occurrences[currentIndex].id, audio?.error == nil, !retryingPlayback {
                 audio?.play()
             } else {
@@ -467,10 +498,31 @@ final class NowPlayingModel {
             pauseReportingSegment()
             cancelPlaybackRetry()
             if resolvingResource {
-                resourceRevision = UUID()
+                let revision = UUID()
+                resourceRevision = revision
                 resourceTask?.cancel()
                 resourceTask = nil
                 resolvingResource = false
+                setLoadingSingAlong(false)
+                if let audio, loadedEntry == currentEntryID {
+                    let desiredSingAlong = isSingAlongEnabled
+                    let entry = currentEntryID
+                    Task { @MainActor [weak self] in
+                        let activeSingAlong = await audio.activeResourceIsSingAlong()
+                        guard let self, self.resourceRevision == revision, self.currentEntryID == entry else { return }
+                        if !desiredSingAlong {
+                            self.setSingAlongEnabledState(false)
+                            audio.restoreFullVocalOnActiveStream()
+                            self.onSingAlongUISync?(false, self.singAlongVocalLevel)
+                        } else {
+                            self.setSingAlongEnabledState(activeSingAlong)
+                            if activeSingAlong {
+                                audio.setSingAlongVocalLevel(Float(self.singAlongVocalLevel))
+                            }
+                            self.onSingAlongUISync?(activeSingAlong, self.singAlongVocalLevel)
+                        }
+                    }
+                }
             }
             lastAutoMixHandoff = nil
             advanceAfterRecommendations = nil
@@ -556,7 +608,7 @@ final class NowPlayingModel {
         select(targetIndex)
     }
 
-    func select(_ index: Int, at position: Double = 0) {
+    func select(_ index: Int, at position: Double = 0, singAlongFallbackToOriginalOnFailure: Bool = false) {
         guard occurrences.indices.contains(index) else { return }
         AppLogger.playback.notice("action.playback.select index=\(index) track=\(Self.diagnosticTrackTag(self.occurrences[index].song), privacy: .public)")
         finishReportingSession(reason: .ui)
@@ -573,7 +625,8 @@ final class NowPlayingModel {
         history.carryRecording(for: selectedEntry, to: playbackGeneration)
         lastAutoMixHandoff = nil
         updatingTime = true; elapsed = position; updatingTime = false
-        startCurrent(at: position)
+        startCurrent(at: position, singAlongFallbackToOriginalOnFailure: singAlongFallbackToOriginalOnFailure)
+        updateAutoplayForCurrentTrack()
         if let continuation { replenish(continuation, false, false) }
     }
 
@@ -583,10 +636,15 @@ final class NowPlayingModel {
               toOffset >= 0, toOffset <= indices.count else { return }
         var moved = indices.map { occurrences[$0] }
         moved.move(fromOffsets: fromOffsets, toOffset: toOffset)
+        // A drag cannot change which entries will be removed when autoplay is turned off.
+        if !recommendedEntries.isEmpty {
+            let boundary = autoplayStartIndex
+            guard zip(indices, moved).allSatisfy({ ($0 >= boundary) == recommendedEntries.contains($1.id) }) else { return }
+        }
         var reordered = occurrences
         for (slot, entry) in zip(indices, moved) { reordered[slot] = entry }
         occurrences = reordered
-        if !isShuffled { originalOrder = entryIDs + suspended.map(\.id) }
+        if !isShuffled { originalOrder = entryIDs }
         prepareNext(); saveQueue()
     }
 
@@ -624,7 +682,6 @@ final class NowPlayingModel {
         errorMessage = nil
         lastAutoMixHandoff = nil
         applyingState = true
-        suspended = []
         originalOrder = []
         userQueuedIDs = []
         currentEntryWasUserQueued = false
@@ -805,6 +862,7 @@ final class NowPlayingModel {
             repeatMode = .off
         }
         startCurrent()
+        resumePreferredAutoplay()
     }
 
     func insertNext(_ songs: [LibrarySongItem], userQueued: Bool = true) {
@@ -848,18 +906,29 @@ final class NowPlayingModel {
         appendToEnd(songs, userQueued: false)
     }
 
-    func appendToEnd(_ songs: [LibrarySongItem], userQueued: Bool, recommended: Bool = false) {
+    func appendToEnd(_ songs: [LibrarySongItem], userQueued: Bool, recommendationsFrom start: Int? = nil) {
         guard !songs.isEmpty else { return }
         let previousNextEntry = nextPlaybackIndex.flatMap { occurrences.indices.contains($0) ? occurrences[$0].id : nil }
         queueRestorationFailed = false
         let additions = songs.map { QueueOccurrence($0) }
         let ids = additions.map(\.id)
-        occurrences.append(contentsOf: additions)
-        originalOrder.append(contentsOf: ids)
-        if recommended { recommendedEntries.formUnion(ids) }
+        let position = start ?? (userQueued ? autoplayReplacementIndex : occurrences.endIndex)
+        let end = start == nil ? position : occurrences.endIndex
+        if end > position {
+            let removed = Set(occurrences[position..<end].map(\.id))
+            recommendedEntries.subtract(removed)
+            originalOrder.removeAll { removed.contains($0) }
+        }
+        if position < occurrences.endIndex, let anchor = originalOrder.firstIndex(of: occurrences[position].id) {
+            originalOrder.insert(contentsOf: ids, at: anchor)
+        } else {
+            originalOrder.append(contentsOf: ids)
+        }
+        if start != nil { recommendedEntries.formUnion(ids) }
+        occurrences.replaceSubrange(position..<end, with: additions)
         if userQueued { userQueuedIDs.formUnion(ids) }
         let currentNextEntry = nextPlaybackIndex.flatMap { occurrences.indices.contains($0) ? occurrences[$0].id : nil }
-        if recommended || currentNextEntry != previousNextEntry { prepareNext() }
+        if start != nil || currentNextEntry != previousNextEntry { prepareNext() }
         saveQueue()
     }
 
@@ -886,12 +955,35 @@ final class NowPlayingModel {
     var loadedEntry: UUID? {
         didSet {
             loadedResourceURL = nil
+            loadedResourceFileExtension = nil
             loadedAudioFileURL = nil
             isPlayingDownloadedResource = false
         }
     }
-    @ObservationIgnored var loadedResourceURL: URL?
-    var loadedAudioFileURL: URL?
+    @ObservationIgnored var loadedResourceURL: URL? {
+        didSet {
+            guard loadedResourceURL != oldValue else { return }
+            updateLoadedResourceFormatName()
+        }
+    }
+    @ObservationIgnored var loadedResourceFileExtension: String? {
+        didSet {
+            guard loadedResourceFileExtension != oldValue else { return }
+            updateLoadedResourceFormatName()
+        }
+    }
+    private func updateLoadedResourceFormatName() {
+        loadedResourceFormatName = loadedResourceURL.flatMap(AudioFileQualitySpec.losslessFormatName(for:))
+            ?? AudioFileQualitySpec.losslessFormatName(forExtension: loadedResourceFileExtension)
+    }
+    private(set) var loadedResourceFormatName: String?
+    var loadedAudioFileURL: URL? {
+        didSet {
+            guard loadedAudioFileURL != oldValue else { return }
+            loadedAudioFileSpec = loadedAudioFileURL.flatMap(AudioFileQualitySpec.inspect(url:))
+        }
+    }
+    private(set) var loadedAudioFileSpec: AudioFileQualitySpec?
     var isPlayingDownloadedResource = false
     func displaysDownloadedQuality(fileExists: Bool = false) -> Bool {
         if loadedEntry != nil || loadedAudioFileURL != nil { return isPlayingDownloadedResource }
@@ -903,11 +995,134 @@ final class NowPlayingModel {
               ["mp3", "wav", "flac", "aac", "alac", "aiff", "aif", "m4a"].contains(ext) else { return nil }
         return ext == "aif" ? "AIFF" : ext.uppercased()
     }
-    @ObservationIgnored var preparedEntry: UUID? { didSet { preparedResourceMetadata = nil } }
-    @ObservationIgnored var preparedResourceMetadata: (url: URL, quality: String?, isDownloaded: Bool)?
+    @ObservationIgnored var preparedEntry: UUID? {
+        didSet {
+            preparedResourceMetadata = nil
+            if let entry = preparedEntry, isAutoMixEnabled,
+               let song = occurrences.first(where: { $0.id == entry })?.song {
+                probePreparedTrackSingAlongAvailabilityIfNeeded(for: song.id)
+            }
+        }
+    }
+    @ObservationIgnored var preparedResourceMetadata: (url: URL, quality: String?, isDownloaded: Bool, isSingAlong: Bool)?
     @ObservationIgnored var configuringAudio = false
     @ObservationIgnored var lastSavedPlaybackTime = Date.distantPast
     @ObservationIgnored var resolveResource: (@MainActor (String) async throws -> PlaybackResource)?
+
+    private(set) var isSingAlongEnabled = false
+    private(set) var singAlongVocalLevel: Double = PlayerSingAlong.defaultVocalLevel
+    private(set) var isLoadingSingAlong = false
+    private(set) var singAlongAvailableTrackIDs: Set<String> = []
+    private(set) var singAlongUnavailableTrackIDs: Set<String> = []
+
+    @ObservationIgnored var probeSingAlongAvailability: (@MainActor (String) async -> Bool?)? {
+        didSet { probeCurrentTrackSingAlongAvailabilityIfNeeded() }
+    }
+    @ObservationIgnored var resolveSingAlongResource: (@MainActor (String, Float) async throws -> PlaybackResource?)?
+    @ObservationIgnored var onSingAlongUISync: ((Bool, Double) -> Void)?
+    @ObservationIgnored var onSingAlongAvailabilityChanged: (() -> Void)?
+    @ObservationIgnored var onSingAlongFailureToast: ((String) -> Void)?
+    @ObservationIgnored private var singAlongProbeTask: Task<Void, Never>?
+    @ObservationIgnored private var singAlongProbingTrackID: String?
+    @ObservationIgnored private var singAlongPreparedProbeTask: Task<Void, Never>?
+    @ObservationIgnored private var singAlongPreparedProbingTrackID: String?
+
+    func isSingAlongAvailable(for trackID: String) -> Bool {
+        singAlongAvailableTrackIDs.contains(trackID)
+    }
+
+    func markSingAlongAvailability(trackID: String, available: Bool) {
+        let changed: Bool
+        if available {
+            let removed = singAlongUnavailableTrackIDs.remove(trackID) != nil
+            let inserted = singAlongAvailableTrackIDs.insert(trackID).inserted
+            changed = removed || inserted
+        } else {
+            let removed = singAlongAvailableTrackIDs.remove(trackID) != nil
+            let inserted = singAlongUnavailableTrackIDs.insert(trackID).inserted
+            changed = removed || inserted
+        }
+        let matchesActive = (hasCurrent && current.id == trackID)
+            || activeAutoMixDestination.map { occurrences[$0.index].song.id == trackID } == true
+        if changed, matchesActive {
+            onSingAlongAvailabilityChanged?()
+        }
+    }
+
+    func setSingAlongEnabledState(_ enabled: Bool) {
+        isSingAlongEnabled = enabled
+    }
+
+    func setSingAlongVocalLevelState(_ level: Double) {
+        let clamped = level.isFinite ? min(max(level, 0), 1) : PlayerSingAlong.defaultVocalLevel
+        singAlongVocalLevel = clamped
+    }
+
+    func setLoadingSingAlong(_ loading: Bool) {
+        isLoadingSingAlong = loading
+    }
+
+    func clearSingAlongStateOnAccountChange() {
+        singAlongProbeTask?.cancel()
+        singAlongProbeTask = nil
+        singAlongProbingTrackID = nil
+        singAlongPreparedProbeTask?.cancel()
+        singAlongPreparedProbeTask = nil
+        singAlongPreparedProbingTrackID = nil
+        singAlongAvailableTrackIDs.removeAll()
+        singAlongUnavailableTrackIDs.removeAll()
+        isLoadingSingAlong = false
+        if isSingAlongEnabled {
+            isSingAlongEnabled = false
+            onSingAlongUISync?(false, singAlongVocalLevel)
+        }
+        onSingAlongAvailabilityChanged?()
+    }
+
+    func probePreparedTrackSingAlongAvailabilityIfNeeded(for trackID: String) {
+        guard let probe = probeSingAlongAvailability else { return }
+        if singAlongAvailableTrackIDs.contains(trackID) || singAlongUnavailableTrackIDs.contains(trackID) {
+            return
+        }
+        if singAlongPreparedProbingTrackID == trackID, singAlongPreparedProbeTask != nil {
+            return
+        }
+        singAlongPreparedProbeTask?.cancel()
+        singAlongPreparedProbingTrackID = trackID
+        let owner = resolvedOnlineOwnerID
+        singAlongPreparedProbeTask = Task { @MainActor [weak self] in
+            let result = await probe(trackID)
+            guard !Task.isCancelled, let self, self.singAlongPreparedProbingTrackID == trackID else { return }
+            self.singAlongPreparedProbeTask = nil
+            self.singAlongPreparedProbingTrackID = nil
+            guard self.resolvedOnlineOwnerID == owner else { return }
+            guard let result else { return }
+            self.markSingAlongAvailability(trackID: trackID, available: result)
+        }
+    }
+
+    func probeCurrentTrackSingAlongAvailabilityIfNeeded() {
+        guard hasCurrent, let probe = probeSingAlongAvailability else { return }
+        let trackID = current.id
+        if singAlongAvailableTrackIDs.contains(trackID) || singAlongUnavailableTrackIDs.contains(trackID) {
+            return
+        }
+        if singAlongProbingTrackID == trackID, singAlongProbeTask != nil {
+            return
+        }
+        singAlongProbeTask?.cancel()
+        singAlongProbingTrackID = trackID
+        let owner = resolvedOnlineOwnerID
+        singAlongProbeTask = Task { @MainActor [weak self] in
+            let result = await probe(trackID)
+            guard !Task.isCancelled, let self, self.singAlongProbingTrackID == trackID else { return }
+            self.singAlongProbeTask = nil
+            self.singAlongProbingTrackID = nil
+            guard self.resolvedOnlineOwnerID == owner else { return }
+            guard let result else { return }
+            self.markSingAlongAvailability(trackID: trackID, available: result)
+        }
+    }
     @ObservationIgnored var shouldRetainSavedFavorite: ((LibrarySongItem) -> Bool)?
     @ObservationIgnored var offlineSong: (@MainActor (String) -> LibrarySongItem?)?
     @ObservationIgnored var downloadedHistorySong: (@MainActor (String, URL) -> LibrarySongItem?)?
@@ -928,7 +1143,10 @@ final class NowPlayingModel {
     @ObservationIgnored var playbackRetryTask: Task<Void, Never>?
     @ObservationIgnored var playbackRetryCount = 0
     @ObservationIgnored var failedStreamURLs: Set<URL> = []
+    @ObservationIgnored var playbackRetryConfirmedAt: TimeInterval?
+    @ObservationIgnored var playbackRetryConfirmedElapsed: Double?
     @ObservationIgnored let playbackRetryDelays: [Duration]
+    @ObservationIgnored let playbackRetryStabilityDuration: TimeInterval
     var actualQuality: String?
     @ObservationIgnored var resolveURL: ((String) -> URL?)?
     @ObservationIgnored var persistenceURL: URL?

@@ -37,7 +37,7 @@ enum LxMusicQuality: String, Codable, CaseIterable, Sendable, Identifiable {
         case .k128: "标准"
         case .k320: "高品质"
         case .flac: "无损"
-        case .flac24bit: "Hi-Res"
+        case .flac24bit: "高解析度无损"
         }
     }
 
@@ -49,6 +49,8 @@ enum LxMusicQuality: String, Codable, CaseIterable, Sendable, Identifiable {
         case .flac24bit: "FLAC 24bit"
         }
     }
+
+    var isLosslessOrHigher: Bool { self == .flac || self == .flac24bit }
 
     var rank: Int {
         switch self {

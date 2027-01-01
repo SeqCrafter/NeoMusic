@@ -15,11 +15,11 @@ Title swipes commit playback selection on gesture release and use SwiftUI's
 interruptible spring animation to settle the selected title.
 
 LNPopupUI: https://github.com/LeoNatan/LNPopupUI
-Baseline 60853564423524c9ed15cc74c5969d3e1ca666f1, MIT.
+Baseline 4.0.6 / d289b7042cdd62984bdaf99903b83672a54fc96d, MIT.
 NeoMusic forwards optional custom-title accessibility metadata to LNPopupItem's
 public accessibilityLabel and accessibilityHint properties for the mini-player.
 LNPopupController: https://github.com/LeoNatan/LNPopupController
-Baseline 4.6.3 / fe0d1b8ce3c6464a63f0dc5e82d4c1b641adb8cc, MIT.
+Baseline 4.6.7 / 96410b2498fabf227ea494bf09963a79c505e892, MIT.
 Currently used artwork-host, binding synchronization and title gesture patches
 from NeoDizzy are applied, along with NeoMusic appearance and local bar-placement
 trait forwarding corrections. There is no external-accessory portal fork
@@ -51,3 +51,14 @@ solver (https://github.com/pushkine, MIT). Combined with NeoMusic's GNU GPL v3.0
 code as permitted by Section 13 of both GNU GPL v3.0 and GNU AGPL v3.0. Full
 MelismaKit NOTICE and GNU AGPL v3.0 license text accompany this application in
 ThirdPartyLicenses.txt.
+
+NeriPlayer — lyric credit and notice filtering (GPL-3.0)
+Upstream: https://github.com/cwuom/NeriPlayer/tree/8b6764d71682d5d51554f07d2380915e7720ffc9/modules/lyrics
+Authors: cwuom and NeriPlayer contributors
+Sources: src/main/java/moe/ouom/neriplayer/lyrics/parser/LyricCreditFilter.kt
+         src/test/java/moe/ouom/neriplayer/lyrics/parser/LyricCreditFilterTest.kt
+Swift port by FrontAMPlayer, 2026-12-31. See GPL-3.0.txt.
+https://github.com/Fab1e2000/FrontAM/blob/1deeb57bd378f963ca1ebb6f8403c69f0b4598b1/Sources/FrontAMPlayer/Lyrics/LyricsCreditFilter.swift
+NeoMusic adapts this filter in Core/Lyrics for compatibility with FrontAM
+0.5.1. Timing alignment and display filtering use the original row indices.
+The filter also recognizes structured JSON metadata.

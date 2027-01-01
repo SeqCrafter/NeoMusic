@@ -85,7 +85,7 @@ final class LxScriptRuntime: @unchecked Sendable {
 
     func start(script: String) async throws -> [String: LxSourceCapabilities] {
         try await withCheckedThrowingContinuation { continuation in
-            queue.async {
+            queue.async { [self] in
                 guard self.context == nil else {
                     continuation.resume(throwing: LxMusicError.sourceInitFailed("脚本已启动"))
                     return
@@ -109,7 +109,7 @@ final class LxScriptRuntime: @unchecked Sendable {
 
     func request(source: LxSourceKey, action: String, info: LxJSON, timeout: TimeInterval = 20) async throws -> LxJSON {
         try await withCheckedThrowingContinuation { continuation in
-            queue.async {
+            queue.async { [self] in
                 guard !self.isClosed, let context = self.context else {
                     continuation.resume(throwing: LxMusicError.cancelled)
                     return
@@ -215,13 +215,12 @@ final class LxScriptRuntime: @unchecked Sendable {
                 let actions = (sourceValue["actions"]?.array ?? [])
                     .compactMap { $0.stringValue }
                     .filter { [LxSourceCapabilities.musicURL, LxSourceCapabilities.lyric, LxSourceCapabilities.pic].contains($0) }
-                let allowedActions = sourceKey == .local
-                    ? actions
-                    : actions.filter { $0 == LxSourceCapabilities.musicURL }
                 let qualitys = (sourceValue["qualitys"]?.array ?? [])
                     .compactMap { LxMusicQuality.parse($0.stringValue) }
-                guard !allowedActions.isEmpty, sourceKey == .local || !qualitys.isEmpty else { continue }
-                capabilities[key] = LxSourceCapabilities(actions: allowedActions, qualitys: qualitys)
+                // Online platforms require playback, but may also provide timed lyrics and artwork.
+                guard !actions.isEmpty, sourceKey == .local ||
+                        (actions.contains(LxSourceCapabilities.musicURL) && !qualitys.isEmpty) else { continue }
+                capabilities[key] = LxSourceCapabilities(actions: actions, qualitys: qualitys)
             }
         }
         guard !capabilities.isEmpty else {

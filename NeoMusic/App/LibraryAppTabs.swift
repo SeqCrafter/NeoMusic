@@ -25,6 +25,9 @@ struct LibraryAppTabs<Library: View>: View {
     var playlistTabs: [AppTabPlaylist] = []
     var playlistFolders: [AppTabFolder] = []
     var favoritesArtwork: Artwork = .favorites
+    var onCreatePlaylist: (@MainActor () -> Void)? = nil
+    var sidebarContextMenu: ((AppTab) -> UIMenu?)? = nil
+    var artistsSplit: (@MainActor (LibraryDetailNavigation) -> (primary: AnyView, secondary: AnyView))? = nil
     var onSidebarVisibilityChange: ((Bool) -> Void)? = nil
     @Environment(\.artworkLoadAction) private var loadArtwork
     @Environment(\.displayScale) private var displayScale
@@ -44,9 +47,9 @@ struct LibraryAppTabs<Library: View>: View {
     var body: some View {
         let _ = (horizontalSizeClass, songPlaybackIndicatorsActive, isPad ? sidebarArtworks.revision : 0)
         let artworkTask = isPad ? SidebarArtworkTaskKey(
-            playlists: playlistTabs, favoritesArtwork: favoritesArtwork, isOffline: false
+            playlists: playlistTabs, favoritesArtwork: favoritesArtwork, isOffline: LibraryNetworkAccess.isOffline
         ) : nil
-        let order = storesOrder
+        let configuredOrder = storesOrder
             ? AppTabOrder.displayed(order: storedOrder, hidden: hiddenTabs, playlists: playlistTabs.map(\.id))
             : tabOrder
         let playlistTitles = Dictionary(playlistTabs.lazy.filter { !$0.id.isEmpty && !$0.id.contains(",") }
@@ -55,8 +58,11 @@ struct LibraryAppTabs<Library: View>: View {
             .map { ($0.id, $0.artwork) }, uniquingKeysWith: { first, _ in first })
         let folderTitles = Dictionary(playlistFolders.lazy.filter { !$0.id.isEmpty && !$0.id.contains(",") }
             .map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
-        let sidebarGroups = sidebarTabGroups(excluding: Set(order))
-        let allTabIDs = order + sidebarGroups.flatMap(\.children)
+        let compactPlaylists = isPad && horizontalSizeClass == .compact && !configuredOrder.contains(.playlists)
+        let sidebarGroups = sidebarTabGroups(excluding: Set(configuredOrder), compactPlaylists: compactPlaylists)
+        let allTabIDs = configuredOrder + sidebarGroups.flatMap(\.children)
+        // In a narrow iPad window UIKit presents the sidebar group as a bottom tab.
+        let order = compactPlaylists ? configuredOrder + [.playlists] : configuredOrder
         FrontAMTabs(selection: $selection, colorScheme: colorScheme,
                     customizationIdentifier: "com.neomusic.tabs",
                     order: { order },
@@ -71,6 +77,7 @@ struct LibraryAppTabs<Library: View>: View {
                     sidebarBottomView: isPad ? { environment in
                         AnyView(
                             SidebarAccountFooter()
+                                .environment(environment[LxSourceStore.self])
                                 .environment(environment[PlaylistLibrary.self])
                                 .environment(\.openAccountPage, environment.openAccountPage)
                                 .environment(\.songRowPlayback, environment.songRowPlayback)
@@ -78,10 +85,12 @@ struct LibraryAppTabs<Library: View>: View {
                                 .environment(\.libraryDownloads, environment.libraryDownloads)
                                 .environment(\.artworkLoadAction, environment.artworkLoadAction)
                                 .environment(\.playlistSignInPage, environment.playlistSignInPage)
+                                .environment(\.colorScheme, colorScheme ?? environment.colorScheme)
                                 .environment(\.locale, environment.locale)
                                 .environment(\.dynamicTypeSize, environment.dynamicTypeSize)
                         )
                     } : nil,
+                    sidebarContextMenu: isPad ? sidebarContextMenu : nil,
                     onSidebarVisibilityChange: onSidebarVisibilityChange) { environment in
             fallbackNavigations.prunePlaylists(keeping: Set(playlistTitles.keys),
                                                keepingFolders: Set(folderTitles.keys))
@@ -95,7 +104,7 @@ struct LibraryAppTabs<Library: View>: View {
         }
     }
 
-    private func sidebarTabGroups(excluding topLevel: Set<AppTab>) -> [FrontAMTabGroup<AppTab>] {
+    private func sidebarTabGroups(excluding topLevel: Set<AppTab>, compactPlaylists: Bool) -> [FrontAMTabGroup<AppTab>] {
         var groups: [FrontAMTabGroup<AppTab>] = []
 
         let libraryChildren: [AppTab] = [.library, .artists, .albums, .songs, .downloaded]
@@ -161,12 +170,22 @@ struct LibraryAppTabs<Library: View>: View {
 
         let playlistsGroupNodes = fixedNodes + rootFolderNodes + rootPlaylistNodes
         if !playlistsGroupNodes.isEmpty {
+            let actions: [FrontAMTabSidebarAction] = onCreatePlaylist.map { handler in
+                [FrontAMTabSidebarAction(
+                    identifier: "sidebar.newPlaylist",
+                    title: "新建播放列表",
+                    image: UIImage(systemName: "plus"),
+                    handler: handler
+                )]
+            } ?? []
             groups.append(FrontAMTabGroup(
                 identifier: "sidebar.playlists",
                 title: "播放列表",
                 image: UIImage(systemName: "music.note.list"),
+                replacesTopTab: compactPlaylists ? .playlists : nil,
                 nodes: playlistsGroupNodes,
-                sidebarOnly: true
+                sidebarOnly: !compactPlaylists,
+                sidebarActions: actions
             ))
         }
         return groups
@@ -241,6 +260,17 @@ struct LibraryAppTabs<Library: View>: View {
                                                 provider: loadArtwork.provider, displayScale: displayScale)
                 }
                 let bridge = configureSection(id, environment: environment)
+                if isPad && id == .artists, let artistsSplit {
+                    return tab(id, title: nil, image: nil, navigation: bridge) { [destination] in
+                        let pair = artistsSplit(bridge)
+                        return bridge.makeSplitViewController(
+                            primary: pair.primary,
+                            primaryTitle: id.title,
+                            secondary: pair.secondary,
+                            compact: destination(route)
+                        )
+                    }
+                }
                 let rootTitle = pageTitle ?? ((title != nil || id == .favorites) ? "" : id.title)
                 return tab(id, title: title, image: icon, navigation: bridge) { [destination] in
                     let nav = bridge.makeNavigationController(root: destination(route), rootTitle: rootTitle)

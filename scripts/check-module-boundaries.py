@@ -52,7 +52,9 @@ def check_source(relative: Path, text: str) -> list[str]:
         allowed = module in (ONLINE_IMPORTS if online else COMMON_IMPORTS)
         allowed |= relative == Path("NeoMusic/Core/Playback/AutoMix/AutoMixAudioAnalyzer.swift") and module == "CoreML"
         allowed |= relative == Path("NeoMusic/Core/Playback/AutoMix/BeatNetFeatureExtractor.swift") and module == "Accelerate"
+        allowed |= relative == Path("NeoMusic/Core/Playback/AutoMix/AutoMixSpectrogram.swift") and module == "Accelerate"
         allowed |= relative == Path("NeoMusic/Core/Playback/AudioSpectrumAnalyzer.m") and module in {"Accelerate", "MediaToolbox"}
+        allowed |= relative == Path("NeoMusic/Core/Playback/SpatialAudioOutputRenderer.m") and module in {"CoreMedia", "AudioToolbox", "Accelerate", "mach"}
         allowed |= player and relative.suffix == ".metal" and module == "metal_stdlib"
         allowed |= player and module in PLAYER_IMPORTS
         allowed |= account_ui and module in {"WebKit", "FrontAMNavigation", "FrontAMPages"}

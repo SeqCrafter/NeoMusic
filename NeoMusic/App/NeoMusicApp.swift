@@ -14,7 +14,7 @@ struct NeoMusicApp: App {
             ArtworkImagePipeline.configureMemoryCache()
         }
         let runtime = AppRuntime.shared
-        LibraryNetworkAccess.configure(isOffline: { false }, toasts: runtime.container.toasts)
+        LibraryNetworkAccess.configure(isOffline: { runtime.sources.isOffline }, toasts: runtime.container.toasts)
         _runtime = State(initialValue: runtime)
         #if DEBUG
         if !DebugLaunchRouter.isPreviewLaunch { runtime.start() }
@@ -110,6 +110,16 @@ struct NeoMusicApp: App {
     private var libraryApp: some View {
         runtime.container.app
             .overlay { LaunchReveal() }
+            .onChange(of: runtime.sources.currentQuality) { _, _ in
+                runtime.container.player.reloadPreparedNextResource()
+            }
+            .onChange(of: runtime.sources.isOffline) { _, _ in
+                runtime.container.player.autoplayAvailabilityChanged()
+            }
+            .onChange(of: runtime.online.recommendationSources) { _, _ in
+                runtime.container.player.autoplayAvailabilityChanged()
+                runtime.container.player.reloadPreparedNextResource()
+            }
             .environment(runtime.sources)
             .environment(runtime.online)
             .environment(runtime.search)

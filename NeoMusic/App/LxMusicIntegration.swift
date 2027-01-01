@@ -21,6 +21,10 @@ final class LxMusicIntegration {
     private(set) var isLoadingHotKeywords = false
     private(set) var hotKeywordError: String?
 
+    @ObservationIgnored var stationTask: Task<Void, Never>?
+    @ObservationIgnored var refillTask: Task<Void, Never>?
+    @ObservationIgnored var fillingStation: PlaybackQueueContinuation?
+    @ObservationIgnored var recommendationSearch: (String, [LxSourceKey]) async -> [Result<LxCatalogClient.SearchPage, Error>]
     @ObservationIgnored var onPublication: (() -> Void)?
     @ObservationIgnored private var hotKeywordsTask: Task<Void, Never>?
     @ObservationIgnored private var favoriteSaveTask: Task<Void, Never>?
@@ -34,10 +38,17 @@ final class LxMusicIntegration {
         self.container = container
         self.sources = sources
         self.catalog = catalog
+        recommendationSearch = { query, targets in
+            await catalog.searchPages(query, sources: targets, page: 1, limit: 25)
+        }
         self.registry = registry
         self.defaults = defaults
         favoriteIDs = Set(defaults.stringArray(forKey: AppDefaultsKey.lxFavoriteSongs) ?? [])
         container.playbackAccountID = OnlineSongIdentity.ownerID
+        container.catalog.activeArtistOwner = { OnlineSongIdentity.ownerID }
+        container.playlistLibrary.onPlaylistSongsAdded = { [weak self] songs in
+            self?.registerArtistCredits(songs)
+        }
         container.playlistLibrary.restoredOnlineOwnerID = OnlineSongIdentity.ownerID
         container.playlistLibrary.onlineOwnerID = OnlineSongIdentity.ownerID
         installBridge()
@@ -53,6 +64,7 @@ final class LxMusicIntegration {
         }
         var bridge = OnlineBridge()
         bridge.favoriteForAccountSong = { [weak self] song in self?.favoriteState(for: song) }
+        configureAutoplay(&bridge)
         container.installOnlineBridge(bridge)
         container.player.restoreOnlineIdentity(ownerID: OnlineSongIdentity.ownerID)
         publishOnlineSongs()
@@ -76,6 +88,12 @@ final class LxMusicIntegration {
 
     // MARK: - Playback / lyrics
 
+    func remember(_ songs: [LxMusicSong]) {
+        registry.register(songs, preserving: favoriteIDs
+            .union(container.playlistLibrary.contents.values.joined().lazy.filter(\.isOnline).map(\.id))
+            .union(container.player.queue.lazy.map(\.id)))
+    }
+
     private func song(id: String) -> LxMusicSong? {
         if let registered = registry.song(id: id) { return registered }
         guard let parts = OnlineSongIdentity.parseSourceAndSongID(id) else { return nil }
@@ -92,7 +110,7 @@ final class LxMusicIntegration {
             artworkURL: nil,
             qualities: [.k128]
         )
-        registry.register([song])
+        remember([song])
         return song
     }
 
@@ -109,7 +127,14 @@ final class LxMusicIntegration {
             return pages.flatMap { (try? $0.get().songs) ?? [] }
         }
         try Task.checkCancellation()
-        return PlaybackResource(url: resolved.url, quality: resolved.quality.rawValue, songID: id)
+        var resource = PlaybackResource(url: resolved.url, quality: resolved.playbackQuality,
+                                        songID: id, fileExtension: resolved.fileExtension)
+        if player.isAutoMixEnabled, !sources.usesCellular, song.duration <= 15 * 60,
+           let ext = resolved.fileExtension, ["mp3", "flac", "aac", "m4a", "mp4", "wav", "alac"].contains(ext) {
+            (resource.streamCache, resource.autoMixSource) = LxAutoMixFiles.shared.playbackAttachments(
+                fileExtension: ext, quality: resolved.quality)
+        }
+        return resource
     }
 
     private func resolveLyrics(_ id: String) async -> LyricsDocument {
@@ -117,7 +142,10 @@ final class LxMusicIntegration {
             return LyricsDocument()
         }
         if let scripted = await sources.scriptLyrics(for: song) {
-            return LyricsDocument.merge(original: scripted.original, translation: scripted.translation, source: "落雪音乐源")
+            let document = await LyricsDocument.lxLyrics(original: scripted.original,
+                                                        translation: scripted.translation, words: scripted.words)
+            if !document.isEmpty { return document }
+            guard !Task.isCancelled else { return LyricsDocument() }
         }
         do {
             let lyric = try await catalog.lyrics(for: song)
@@ -154,7 +182,7 @@ final class LxMusicIntegration {
         }
         songs = LxCatalogClient.ranked(songs, keyword: keyword)
         if !succeeded, !targets.isEmpty, let firstError { throw firstError }
-        registry.register(songs)
+        remember(songs)
         publishOnlineSongs()
         return SearchOutcome(songs: songs, hasMore: hasMore)
     }
@@ -209,8 +237,16 @@ final class LxMusicIntegration {
         return projectedSong(song)
     }
 
+    private func registerArtistCredits(_ songs: [LibrarySongItem]) {
+        let lxSongs = songs.filter {
+            $0.unavailabilityReason == nil && OnlineSongIdentity.parseSourceAndSongID($0.id) != nil
+        }
+        if !lxSongs.isEmpty { container.artistPreferences.registerLocalCredits(in: lxSongs) }
+    }
+
     func publishOnlineSongs() {
         let songs = registry.allSongs().map { projectedSong($0) }
+        registerArtistCredits(songs.filter(\.isFavorite))
         let changed = container.songLibrary.replaceOnline(songs)
         container.playlistLibrary.reconcileOnlineSongs(container.songLibrary.onlineSongs, excludingReadOnly: true)
         container.player.reconcileAvailability(songForID: container.runtime.visibleSong(id:))
@@ -224,6 +260,7 @@ final class LxMusicIntegration {
         guard changed else { return }
         defaults.set(Array(favoriteIDs), forKey: AppDefaultsKey.lxFavoriteSongs)
         let songs = registry.allSongs().map { projectedSong($0) }
+        if liked, let added = songs.first(where: { $0.id == id }) { registerArtistCredits([added]) }
         container.songLibrary.replaceOnline(songs)
         let replacements = Dictionary(songs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let order = registry.allSongs().filter { favoriteIDs.contains($0.id) }.reversed().map(\.id)
@@ -253,13 +290,17 @@ final class LxMusicIntegration {
 
     func refreshHotKeywords(force: Bool = false) async {
         guard force || hotKeywords.isEmpty else { return }
+        if !force, let hotKeywordsTask {
+            await hotKeywordsTask.value
+            return
+        }
         hotKeywordsTask?.cancel()
         isLoadingHotKeywords = true
         hotKeywordError = nil
         let scriptSources = LxSourceKey.catalogSources.filter { sources.hasScript(for: $0) }
         let targets = sources.hasEnabledScripts ? scriptSources : LxSourceKey.catalogSources
         let catalog = self.catalog
-        let plan: Task<([String], String?), Never> = Task {
+        let task = Task { [weak self] in
             var words: [String] = []
             var seen = Set<String>()
             var lastError: String?
@@ -276,16 +317,14 @@ final class LxMusicIntegration {
                 }
                 if words.count >= 24 { break }
             }
-            return (words, words.isEmpty ? (lastError ?? "无法获取热门搜索，请检查网络连接。") : nil)
-        }
-        hotKeywordsTask = Task { [weak self] in
-            let value = await plan.value
             guard let self, !Task.isCancelled else { return }
-            self.hotKeywords = value.0
-            self.hotKeywordError = value.1
+            self.hotKeywords = words
+            self.hotKeywordError = words.isEmpty ? (lastError ?? "无法获取热门搜索，请检查网络连接。") : nil
             self.isLoadingHotKeywords = false
+            self.hotKeywordsTask = nil
         }
-        await hotKeywordsTask?.value
+        hotKeywordsTask = task
+        await task.value
     }
 }
 

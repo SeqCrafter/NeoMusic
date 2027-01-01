@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import FrontAMPages
 import Synchronization
 import XCTest
@@ -20,7 +21,24 @@ final class LocalMusicScanTests: XCTestCase, @unchecked Sendable {
         try file.write(from: buffer)
     }
 
-    func testGB18030SidecarAndImportedLyricsPreserveTextAndTime() async throws {
+    func testExistingImportedLyricsOverrideLocalAndLXTracksWithoutChangingFiles() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let reader = PlayerLyricsStoreAdapter(storageDirectory: root, root: root, resolveAudioURL: { _ in nil })
+        await reader.configureRemoteLyrics { _ in XCTFail("Existing import should take priority"); return LyricsDocument() }
+        for id in ["song.wav", "lx:kw:99"] {
+            let name = SHA256.hexDigest(of: Data(id.utf8))
+            let file = root.appending(path: name + ".lrc")
+            let bytes = try XCTUnwrap("[00:01.25]手动导入".data(using: .utf16BigEndian))
+            try bytes.write(to: file)
+            let lyrics = try await reader.load(trackID: id)
+            XCTAssertEqual(lyrics.lines, [LyricsLine(id: 0, time: 1.25, text: "手动导入")])
+            XCTAssertEqual(lyrics.source, "已导入歌词")
+            XCTAssertEqual(try Data(contentsOf: file), bytes)
+        }
+    }
+
+    func testGB18030SidecarLyricsPreserveTextAndTime() async throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let audio = root.appending(path: "song.wav")
@@ -29,25 +47,23 @@ final class LocalMusicScanTests: XCTestCase, @unchecked Sendable {
         // “歌𠀀” uses both the two-byte and four-byte forms of GB18030.
         let bytes = Data("[00:01.25]".utf8) + Data([0xB8, 0xE8, 0x95, 0x32, 0x82, 0x36])
         try bytes.write(to: sidecar)
-        let reader = LyricsReader(storageDirectory: root.appending(path: "imports"))
+        let reader = LyricsReader()
         let expected = [LyricsLine(id: 0, time: 1.25, text: "歌𠀀")]
-        let local = try await reader.load(songID: "song", audioURL: audio, root: root)
+        let local = try await reader.load(audioURL: audio, root: root)
         XCTAssertEqual(local.lines, expected)
-        try await reader.importFile(sidecar, songID: "song")
-        let imported = try await reader.loadImported(songID: "song")
-        XCTAssertEqual(imported?.lines, expected)
     }
 
-    func testImportedUTF16LyricsWithoutBOMKeepTimestampAndText() async throws {
+    func testUTF16SidecarLyricsWithoutBOMKeepTimestampAndText() async throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
-        let file = root.appending(path: "song.lrc")
+        let audio = root.appending(path: "song.wav")
+        let sidecar = root.appending(path: "song.lrc")
+        try writeWave(audio)
         let bytes = try XCTUnwrap("[00:01.25]词".data(using: .utf16BigEndian))
-        try bytes.write(to: file)
-        let reader = LyricsReader(storageDirectory: root.appending(path: "imports"))
-        try await reader.importFile(file, songID: "song")
-        let imported = try await reader.loadImported(songID: "song")
-        XCTAssertEqual(imported?.lines, [LyricsLine(id: 0, time: 1.25, text: "词")])
+        try bytes.write(to: sidecar)
+        let reader = LyricsReader()
+        let local = try await reader.load(audioURL: audio, root: root)
+        XCTAssertEqual(local.lines, [LyricsLine(id: 0, time: 1.25, text: "词")])
     }
 
     func testLyricsTimestampParsesColonCentisecondsAndExplicitHours() {

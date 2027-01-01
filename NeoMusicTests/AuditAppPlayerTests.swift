@@ -1,11 +1,251 @@
+import FrontAMNavigation
+import SwiftUI
+import Network
 import XCTest
 @testable import NeoMusic
+
+@MainActor
+@Observable
+private final class SheetPresentationProbeModel {
+    var showsSheet = false
+    var observedSchemes: [ColorScheme] = []
+}
 
 @MainActor
 final class AuditAppPlayerTests: XCTestCase {
     private func makeSong(_ id: String) -> LibrarySongItem {
         LibrarySongItem(id: id, title: id, artist: "Artist", album: "Album",
                         albumArtist: "Artist", trackNumber: 0, artwork: .missing, duration: 180)
+    }
+
+    func testTabBarFollowsIncomingPageAndReturn() throws {
+        let incoming: ColorScheme?
+        if #available(iOS 27, *) { incoming = nil } else { incoming = .dark }
+        let tabs = AppTabNavigationRegistry(initialTabs: [.library, .home])
+        let stack = tabs.navigation(for: .library)
+        let nav = stack.makeNavigationController(root: AnyView(EmptyView()))
+        let root = try XCTUnwrap(nav.topViewController)
+        let detail = stack.makePage(AnyView(EmptyView()), route: nil)
+        detail.chrome.setColorScheme(.dark)
+        stack.navigationController(nav, willShow: detail, animated: true)
+        XCTAssertEqual(tabs.tabBarColorScheme(for: .library), incoming)
+        XCTAssertNil(tabs.tabBarColorScheme(for: .home))
+        stack.navigationController(nav, willShow: root, animated: true)
+        XCTAssertNil(tabs.tabBarColorScheme(for: .library))
+        stack.navigationController(nav, willShow: detail, animated: true)
+        XCTAssertEqual(tabs.tabBarColorScheme(for: .library), incoming)
+    }
+
+    func testTabBarRestoresSystemStyleAfterDarkDetail() async throws {
+        struct Host: View {
+            let tabs: AppTabNavigationRegistry
+            var body: some View {
+                FrontAMTabs(selection: .constant(AppTab.library),
+                            colorScheme: tabs.tabBarColorScheme(for: .library), order: { [.library] }) { _ in
+                    [FrontAMTabItem(id: .library, identifier: "library", title: "资料库", makeController: {
+                        tabs.navigation(for: .library).makeNavigationController(root: AnyView(Text("资料库")))
+                    })]
+                }
+            }
+        }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let tabs = AppTabNavigationRegistry(initialTabs: [.library])
+        let stack = tabs.navigation(for: .library)
+        let window = UIWindow(windowScene: scene)
+        window.overrideUserInterfaceStyle = .light
+        window.rootViewController = UIHostingController(rootView: Host(tabs: tabs))
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        let nav = try XCTUnwrap(stack.navigationController)
+        let controller = try XCTUnwrap(nav.tabBarController)
+        // On regular-width iPad the sidebar replaces the detached bottom bar.
+        let chrome: UIView = controller.traitCollection.horizontalSizeClass == .regular
+            ? controller.view : controller.tabBar
+        func checkStyle(_ style: UIUserInterfaceStyle) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while chrome.traitCollection.userInterfaceStyle != style && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(chrome.traitCollection.userInterfaceStyle, style)
+        }
+        try await checkStyle(.light)
+        let detail = stack.makePage(AnyView(Color.black), route: nil)
+        detail.chrome.setColorScheme(.dark)
+        nav.pushViewController(detail, animated: false)
+        try await checkStyle(.dark)
+        nav.popViewController(animated: false)
+        try await checkStyle(.light)
+    }
+
+    func testSheetColorSchemeFollowsIncomingLightRootBeforeDidShowAndNeverFlips() async throws {
+        // 1. State transition check: willShow(root) immediately clears activeColorScheme while
+        //    iOS 27 Scheme A keeps tabBarColorScheme/colorScheme on displayedChrome until didShow.
+        let registry = AppTabNavigationRegistry(initialTabs: [.library])
+        let regStack = registry.navigation(for: .library)
+        let regNav = regStack.makeNavigationController(root: AnyView(EmptyView()))
+        let regRoot = try XCTUnwrap(regNav.topViewController)
+        let regDetail = regStack.makePage(AnyView(EmptyView()), route: nil)
+        regDetail.chrome.setColorScheme(.dark)
+
+        regNav.pushViewController(regDetail, animated: false)
+        regStack.navigationController(regNav, willShow: regDetail, animated: false)
+        regStack.navigationController(regNav, didShow: regDetail, animated: false)
+        let pushDeadline = ContinuousClock.now + .seconds(3)
+        while registry.colorScheme(for: .library) != .dark && ContinuousClock.now < pushDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(registry.colorScheme(for: .library), .dark)
+        XCTAssertEqual(registry.activeColorScheme(for: .library), .dark)
+        XCTAssertEqual(
+            AppShell<EmptyView>.resolvedPresentationColorScheme(
+                isPlayerPresented: false,
+                playerColorScheme: .dark,
+                activePageColorScheme: registry.activeColorScheme(for: .library),
+                systemColorScheme: .light
+            ),
+            .dark
+        )
+
+        // Simulate pop starting (willShow root) BEFORE didShow fires:
+        regStack.navigationController(regNav, willShow: regRoot, animated: true)
+        if #available(iOS 27, *) {
+            // Scheme A preserved: bottom tab bar & mini-player chrome stay dark until didShow.
+            XCTAssertEqual(registry.colorScheme(for: .library), .dark)
+            XCTAssertEqual(registry.tabBarColorScheme(for: .library), .dark)
+        }
+        // Active page is already light root; sheets resolve immediately to system appearance:
+        XCTAssertNil(registry.activeColorScheme(for: .library))
+        XCTAssertEqual(
+            AppShell<EmptyView>.resolvedPresentationColorScheme(
+                isPlayerPresented: false,
+                playerColorScheme: .dark,
+                activePageColorScheme: registry.activeColorScheme(for: .library),
+                systemColorScheme: .light
+            ),
+            .light
+        )
+        // In system Dark mode, light root must still follow system Dark mode (not hardcoded light).
+        XCTAssertEqual(
+            AppShell<EmptyView>.resolvedPresentationColorScheme(
+                isPlayerPresented: false,
+                playerColorScheme: .dark,
+                activePageColorScheme: registry.activeColorScheme(for: .library),
+                systemColorScheme: .dark
+            ),
+            .dark
+        )
+        // Full-screen player open still takes precedence over active page.
+        XCTAssertEqual(
+            AppShell<EmptyView>.resolvedPresentationColorScheme(
+                isPlayerPresented: true,
+                playerColorScheme: .dark,
+                activePageColorScheme: registry.activeColorScheme(for: .library),
+                systemColorScheme: .light
+            ),
+            .dark
+        )
+
+        // 2. Live UIKit + SwiftUI sheet check: dark sheet -> pop tail -> open sheet before didShow.
+        struct SheetProbe: View {
+            @Environment(\.colorScheme) var scheme
+            let model: SheetPresentationProbeModel
+            var body: some View {
+                Text("Sheet")
+                    .onAppear { model.observedSchemes.append(scheme) }
+                    .onChange(of: scheme) { _, updated in model.observedSchemes.append(updated) }
+            }
+        }
+        struct Host: View {
+            @Environment(\.colorScheme) private var systemColorScheme
+            let tabs: AppTabNavigationRegistry
+            let model: SheetPresentationProbeModel
+            private var resolvedSheetScheme: ColorScheme {
+                AppShell<EmptyView>.resolvedPresentationColorScheme(
+                    isPlayerPresented: false,
+                    playerColorScheme: .dark,
+                    activePageColorScheme: tabs.activeColorScheme(for: .library),
+                    systemColorScheme: systemColorScheme
+                )
+            }
+            var body: some View {
+                FrontAMTabs(selection: .constant(AppTab.library),
+                            colorScheme: tabs.tabBarColorScheme(for: .library), order: { [.library] }) { _ in
+                    [FrontAMTabItem(id: .library, identifier: "library", title: "资料库", makeController: {
+                        tabs.navigation(for: .library).makeNavigationController(root: AnyView(Text("资料库")))
+                    })]
+                }
+                .sheet(isPresented: Bindable(model).showsSheet) {
+                    SheetProbe(model: model)
+                        .preferredColorScheme(resolvedSheetScheme)
+                        .presentationSizing(.page)
+                }
+            }
+        }
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let tabs = AppTabNavigationRegistry(initialTabs: [.library])
+        let stack = tabs.navigation(for: .library)
+        let model = SheetPresentationProbeModel()
+        let window = UIWindow(windowScene: scene)
+        window.overrideUserInterfaceStyle = .light
+        let rootHost = UIHostingController(rootView: Host(tabs: tabs, model: model))
+        window.rootViewController = rootHost
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+
+        let nav = try XCTUnwrap(stack.navigationController)
+        let controller = try XCTUnwrap(nav.tabBarController)
+        // On regular-width iPad the sidebar replaces the detached bottom bar.
+        let chrome: UIView = controller.traitCollection.horizontalSizeClass == .regular
+            ? controller.view : controller.tabBar
+        let rootPage = try XCTUnwrap(nav.viewControllers.first)
+
+        // Push dark detail and verify sheet opens dark on dark page.
+        let detail = stack.makePage(AnyView(Color.black), route: nil)
+        detail.chrome.setColorScheme(.dark)
+        nav.pushViewController(detail, animated: false)
+        let darkDeadline = ContinuousClock.now + .seconds(5)
+        while chrome.traitCollection.userInterfaceStyle != .dark && ContinuousClock.now < darkDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(chrome.traitCollection.userInterfaceStyle, .dark)
+
+        model.observedSchemes.removeAll()
+        model.showsSheet = true
+        let darkSheetDeadline = ContinuousClock.now + .seconds(5)
+        while (rootHost.presentedViewController?.traitCollection.userInterfaceStyle != .dark
+               || model.observedSchemes.last != .dark)
+                && ContinuousClock.now < darkSheetDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(rootHost.presentedViewController?.traitCollection.userInterfaceStyle, .dark)
+        XCTAssertEqual(model.observedSchemes.last, .dark)
+        model.showsSheet = false
+        let dismissDeadline = ContinuousClock.now + .seconds(5)
+        while rootHost.presentedViewController != nil && ContinuousClock.now < dismissDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        // Now start animated pop back to light root and immediately open sheet BEFORE didShow completes.
+        model.observedSchemes.removeAll()
+        nav.popViewController(animated: true)
+        model.showsSheet = true
+
+        let lightSheetDeadline = ContinuousClock.now + .seconds(5)
+        while (model.observedSchemes.isEmpty || chrome.traitCollection.userInterfaceStyle != .light || stack.displayedChrome?.colorScheme != nil)
+                && ContinuousClock.now < lightSheetDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let presented = try XCTUnwrap(rootHost.presentedViewController)
+        XCTAssertEqual(presented.traitCollection.userInterfaceStyle, .light)
+        XCTAssertEqual(model.observedSchemes, [.light], "Sheet must open in light mode and never flip mid-presentation when didShow arrives")
+        XCTAssertTrue(nav.topViewController === rootPage)
+        XCTAssertNil(stack.displayedChrome?.colorScheme, "displayedChrome must still settle to light root even when a sheet presents mid-pop")
+        XCTAssertEqual(chrome.traitCollection.userInterfaceStyle, .light)
+
+        model.showsSheet = false
     }
 
     func testBridgePublishesBothProvidersTogether() {

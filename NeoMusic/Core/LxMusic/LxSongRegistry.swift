@@ -25,14 +25,15 @@ final class LxSongRegistry {
             songsByID[song.id] = song
             order.append(song.id)
         }
-        trim()
     }
 
     func song(id: String) -> LxMusicSong? {
         songsByID[id]
     }
 
-    func register(_ songs: [LxMusicSong]) {
+    // Only transient search and recommendation results count against the limit.
+    // The host supplies identities after restoring its library and playback queue.
+    func register(_ songs: [LxMusicSong], preserving ids: @autoclosure () -> Set<String> = []) {
         var changed = false
         for song in songs {
             if songsByID[song.id] != song {
@@ -49,7 +50,16 @@ final class LxSongRegistry {
             }
         }
         guard changed || order.count > limit else { return }
-        trim()
+        if order.count > limit {
+            let retained = ids()
+            let transient = order.filter { !retained.contains($0) }
+            let expired = Set(transient.dropLast(limit))
+            if !expired.isEmpty {
+                order.removeAll(where: expired.contains)
+                for id in expired { songsByID.removeValue(forKey: id) }
+                changed = true
+            }
+        }
         if changed { scheduleSave() }
     }
 
@@ -61,14 +71,6 @@ final class LxSongRegistry {
         pendingSave?.cancel()
         pendingSave = nil
         save()
-    }
-
-    private func trim() {
-        guard order.count > limit else { return }
-        let overflow = order.prefix(order.count - limit)
-        let removing = Set(overflow)
-        order.removeFirst(order.count - limit)
-        for id in removing { songsByID.removeValue(forKey: id) }
     }
 
     private func scheduleSave() {

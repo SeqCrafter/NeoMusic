@@ -548,9 +548,345 @@ final class FFmpegAudioTests: XCTestCase {
             XCTAssertEqual(source.seek(offset: 0, whence: SEEK_END), Int64(payload.count), "totalLength must not be truncated")
         }
     }
+
+    func testFourChannelSingAlongMixesAccompanimentAndVocalChannels() throws {
+        let sampleRate: UInt32 = 44_100
+        let channels: UInt16 = 4
+        let frames = Int(sampleRate) * 2
+        let wavURL = URL.temporaryDirectory.appendingPathComponent("SingAlong4Ch-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+
+        var wav = Data()
+        let byteRate = sampleRate * UInt32(channels) * 4
+        let blockAlign = channels * 4
+        let dataBytes = UInt32(frames * Int(blockAlign))
+        wav.append(Data("RIFF".utf8))
+        var chunkSize = UInt32(36 + dataBytes).littleEndian
+        wav.append(Data(bytes: &chunkSize, count: 4))
+        wav.append(Data("WAVEfmt ".utf8))
+        var fmtSize = UInt32(16).littleEndian
+        wav.append(Data(bytes: &fmtSize, count: 4))
+        var audioFormat = UInt16(3).littleEndian // IEEE float
+        wav.append(Data(bytes: &audioFormat, count: 2))
+        var ch = channels.littleEndian
+        wav.append(Data(bytes: &ch, count: 2))
+        var sr = sampleRate.littleEndian
+        wav.append(Data(bytes: &sr, count: 4))
+        var br = byteRate.littleEndian
+        wav.append(Data(bytes: &br, count: 4))
+        var ba = blockAlign.littleEndian
+        wav.append(Data(bytes: &ba, count: 2))
+        var bps = UInt16(32).littleEndian
+        wav.append(Data(bytes: &bps, count: 2))
+        wav.append(Data("data".utf8))
+        var ds = dataBytes.littleEndian
+        wav.append(Data(bytes: &ds, count: 4))
+
+        var samples = [Float]()
+        samples.reserveCapacity(frames * 4)
+        for _ in 0..<frames {
+            samples.append(0.5)   // accL
+            samples.append(0.5)   // accR
+            samples.append(0.25)  // vocL
+            samples.append(0.25)  // vocR
+        }
+        samples.withUnsafeBufferPointer { ptr in
+            wav.append(UnsafeBufferPointer(
+                start: UnsafeRawPointer(ptr.baseAddress!).assumingMemoryBound(to: UInt8.self),
+                count: ptr.count * MemoryLayout<Float>.size
+            ))
+        }
+        try wav.write(to: wavURL)
+
+        let player = FFmpegStreamPlayer(
+            bufferSizeInSeconds: 4,
+            startupBufferSeconds: 0.1,
+            channelMixMode: .fourChannelSingAlong(initialVocalLevel: 0.0)
+        )
+        defer { player.stop() }
+        XCTAssertEqual(player.renderAudioFormat.channelCount, 2)
+
+        player.play(url: wavURL, initialPosition: 0, startPlaying: true)
+        let waitForBuffer: (Double) -> Void = { minSeconds in
+            let deadline = Date().addingTimeInterval(3.0)
+            while (player.isSeeking || player.bufferedDuration < minSeconds) && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+        }
+        waitForBuffer(0.25)
+        XCTAssertGreaterThan(player.duration, 1.5)
+        XCTAssertGreaterThanOrEqual(player.bufferedDuration, 0.25)
+
+        func renderTailPair(frames: AVAudioFrameCount) -> (Float, Float) {
+            let pcm = AVAudioPCMBuffer(pcmFormat: player.renderAudioFormat, frameCapacity: frames)!
+            pcm.frameLength = frames
+            let status = player.renderExternal(inNumberFrames: frames, ioData: pcm.mutableAudioBufferList)
+            XCTAssertEqual(status, noErr)
+            let ptr = pcm.audioBufferList.pointee.mBuffers.mData!.assumingMemoryBound(to: Float.self)
+            let last = (Int(frames) - 1) * 2
+            return (ptr[last], ptr[last + 1])
+        }
+
+        // Initial 0.0 vocal level -> accompaniment only (0.5, 0.5)
+        let (l0, r0) = renderTailPair(frames: 4096)
+        XCTAssertEqual(l0, 0.5, accuracy: 0.001)
+        XCTAssertEqual(r0, 0.5, accuracy: 0.001)
+
+        // 0.4 vocal level -> 0.5 + 0.4 * 0.25 = 0.6
+        player.vocalVolume = 0.4
+        let (l4, r4) = renderTailPair(frames: 4096)
+        XCTAssertEqual(l4, 0.6, accuracy: 0.001)
+        XCTAssertEqual(r4, 0.6, accuracy: 0.001)
+
+        // 1.0 vocal level -> 0.5 + 1.0 * 0.25 = 0.75
+        player.vocalVolume = 1.0
+        let (l1, r1) = renderTailPair(frames: 4096)
+        XCTAssertEqual(l1, 0.75, accuracy: 0.001)
+        XCTAssertEqual(r1, 0.75, accuracy: 0.001)
+
+        // Seek stability on local file:// 4ch source
+        player.seek(to: 0.5, resumeAfterSeek: true)
+        waitForBuffer(0.15)
+        XCTAssertFalse(player.isSeeking)
+        let (ls, rs) = renderTailPair(frames: 4096)
+        XCTAssertEqual(ls, 0.75, accuracy: 0.001)
+        XCTAssertEqual(rs, 0.75, accuracy: 0.001)
+        XCTAssertEqual(player.progress, 0.5, accuracy: 0.2)
+    }
+
+    func testFLACWithTrailingTagsPaddingOrCorruptFrameFinishesCleanlyWithoutError() throws {
+        let baseFLAC = try Data(contentsOf: Self.fixturesDir.appendingPathComponent("audio.flac"))
+
+        var id3v1 = Data("TAG".utf8)
+        id3v1.append(Data(repeating: UInt8(ascii: "X"), count: 125))
+
+        var apeTail = Data("APETAGEX".utf8)
+        apeTail.append(Data((0..<248).map { UInt8(($0 * 31 + 7) & 0xFF) }))
+
+        var corruptMidFLAC = baseFLAC
+        let midStart = corruptMidFLAC.count / 2
+        for i in 0..<64 where midStart + i < corruptMidFLAC.count {
+            corruptMidFLAC[midStart + i] ^= 0xFF
+        }
+
+        let cases: [(name: String, data: Data, startAt: Double, minRenderedSeconds: Double)] = [
+            ("FLAC + trailing ID3v1", baseFLAC + id3v1, 0, 5.8),
+            ("FLAC + trailing ID3v1 seek near EOF", baseFLAC + id3v1, 4.5, 1.2),
+            ("FLAC + trailing APEv2/junk", baseFLAC + apeTail, 0, 5.8),
+            ("FLAC + trailing zero padding", baseFLAC + Data(count: 4096), 0, 5.8),
+            ("FLAC with corrupt mid-stream frame", corruptMidFLAC, 0, 5.0),
+        ]
+
+        for testCase in cases {
+            let server = try LocalRangeHTTPServer(data: testCase.data)
+            defer { server.stop() }
+
+            let player = FFmpegStreamPlayer(bufferSizeInSeconds: 8, startupBufferSeconds: 0.1)
+            defer { player.stop() }
+
+            let box = TestStateBox()
+            let finishedExp = expectation(description: "\(testCase.name) finishes cleanly")
+            player.onError = { err in box.error = err }
+            player.onFinished = { _ in finishedExp.fulfill() }
+
+            player.play(
+                url: server.url,
+                initialPosition: testCase.startAt,
+                startPlaying: true,
+                cacheConfig: .init(prefetchFullTrack: false, expectedByteCount: Int64(testCase.data.count))
+            )
+
+            let eofDeadline = Date().addingTimeInterval(5.0)
+            while !player.hasReachedEOF && box.error == nil && Date() < eofDeadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            XCTAssertNil(box.error, "\(testCase.name) unexpectedly failed: \(String(describing: box.error))")
+            XCTAssertTrue(player.hasReachedEOF, "\(testCase.name) should decode to clean EOF")
+
+            let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: player.renderAudioFormat, frameCapacity: 2048))
+            pcm.frameLength = 2048
+            var renderedFrames = 0
+            for _ in 0..<250 {
+                if player.state == .stopped { break }
+                let before = player.bufferedDuration
+                XCTAssertEqual(player.renderExternal(inNumberFrames: 2048, ioData: pcm.mutableAudioBufferList), noErr)
+                if before > 0 { renderedFrames += 2048 }
+            }
+            wait(for: [finishedExp], timeout: 3.0)
+            XCTAssertNil(box.error, "\(testCase.name) reported error while draining")
+            XCTAssertGreaterThan(Double(renderedFrames) / 44_100.0, testCase.minRenderedSeconds, "\(testCase.name) rendered too little audio")
+        }
+    }
+
+    func testMidStreamHTTPErrorDrainsBufferedPCMBeforeReportingError() throws {
+        // Build an ~11s PCM16 stereo WAV (~1.94 MB, exceeding the 1.5 MB cellular chunk boundary).
+        let sampleRate = 44_100
+        let totalFrames = sampleRate * 11
+        let dataSize = totalFrames * 4
+        var wav = Data(capacity: 44 + dataSize)
+        func appendLE32(_ v: UInt32) { var le = v.littleEndian; wav.append(Data(bytes: &le, count: 4)) }
+        func appendLE16(_ v: UInt16) { var le = v.littleEndian; wav.append(Data(bytes: &le, count: 2)) }
+        wav.append(contentsOf: "RIFF".utf8); appendLE32(UInt32(36 + dataSize))
+        wav.append(contentsOf: "WAVEfmt ".utf8); appendLE32(16); appendLE16(1); appendLE16(2)
+        appendLE32(UInt32(sampleRate)); appendLE32(UInt32(sampleRate * 4)); appendLE16(4); appendLE16(16)
+        wav.append(contentsOf: "data".utf8); appendLE32(UInt32(dataSize))
+        wav.append(Data(repeating: 0x11, count: dataSize))
+
+        let firstChunkLimit = 1_536 * 1024
+        let server = try LocalRangeHTTPServer(data: wav, overrideBehavior: { _, start in
+            start >= firstChunkLimit ? .status(403) : .normal
+        })
+        defer { server.stop() }
+
+        let player = FFmpegStreamPlayer(bufferSizeInSeconds: 4, startupBufferSeconds: 0.1)
+        defer { player.stop() }
+
+        let box = TestStateBox()
+        let errorExp = expectation(description: "Error reported after draining buffered PCM")
+        player.onError = { err in
+            box.error = err
+            errorExp.fulfill()
+        }
+
+        player.play(
+            url: server.url,
+            initialPosition: 0,
+            startPlaying: true,
+            cacheConfig: .init(prefetchFullTrack: false, expectedByteCount: Int64(wav.count))
+        )
+
+        let readyDeadline = Date().addingTimeInterval(4.0)
+        while (player.state != .playing || player.bufferedDuration < 1.5) && box.error == nil && Date() < readyDeadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(player.state, .playing)
+        XCTAssertNil(box.error)
+
+        let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: player.renderAudioFormat, frameCapacity: 4096))
+        pcm.frameLength = 4096
+        var renderedFrames = 0
+        var saw403WhileStillPlaying = false
+        for _ in 0..<250 {
+            if box.error != nil { break }
+            let before = player.bufferedDuration
+            XCTAssertEqual(player.renderExternal(inNumberFrames: 4096, ioData: pcm.mutableAudioBufferList), noErr)
+            if before > 0 { renderedFrames += 4096 }
+            if server.requestCount >= 2 && before > 0.5 && box.error == nil {
+                if !saw403WhileStillPlaying && server.completedRequestCount >= 2 && renderedFrames > 7 * sampleRate {
+                    Thread.sleep(forTimeInterval: 0.07)
+                    saw403WhileStillPlaying = true
+                    player.pause()
+                    // Remain paused beyond the decoder's 350 ms stall limit.
+                    Thread.sleep(forTimeInterval: 0.5)
+                    XCTAssertEqual(player.state, .paused)
+                    XCTAssertNil(box.error)
+                    player.resume()
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+
+        wait(for: [errorExp], timeout: 3.0)
+        XCTAssertNotNil(box.error)
+        XCTAssertTrue(saw403WhileStillPlaying, "Mid-stream HTTP error must wait for buffered PCM to drain instead of cutting off immediately")
+        XCTAssertGreaterThan(Double(renderedFrames) / Double(sampleRate), 7.5, "All ~8.7s of the first valid chunk must play before erroring")
+    }
+
+    func testTruncatedFLACCannotFinishAsACompleteTrack() throws {
+        let data = try Data(contentsOf: Self.fixturesDir.appendingPathComponent("audio.flac"))
+        let server = try LocalRangeHTTPServer(data: data.prefix(data.count / 2))
+        defer { server.stop() }
+        let player = FFmpegStreamPlayer(bufferSizeInSeconds: 8, startupBufferSeconds: 0.1)
+        defer { player.stop() }
+        let failed = expectation(description: "Incomplete FLAC reports a decode failure")
+        player.onError = { _ in failed.fulfill() }
+        player.play(url: server.url, initialPosition: 0, startPlaying: true,
+                    cacheConfig: .init(prefetchFullTrack: false))
+        wait(for: [failed], timeout: 3)
+        XCTAssertFalse(player.hasReachedEOF)
+    }
+
+    func testShortNonRangeBodyCannotReplaceKnownLength() throws {
+        let data = Data(repeating: 1, count: 65536)
+        let server = try LocalRangeHTTPServer(data: data, overrideBehavior: { _, _ in .shortBody })
+        defer { server.stop() }
+        let source = ChunkedHTTPMediaSource(url: server.url,
+            cacheConfig: .init(prefetchFullTrack: false, expectedByteCount: Int64(data.count)))
+        defer { source.close() }
+        var byte: UInt8 = 0
+        XCTAssertEqual(source.seek(offset: 32768, whence: SEEK_SET), 32768)
+        XCTAssertEqual(source.read(into: &byte, maxBytes: 1), -1)
+    }
+
+    func testEmptyRangesBeforeKnownEndAreNotEOF() throws {
+        let data = Data(repeating: 1, count: 65536)
+        let server = try LocalRangeHTTPServer(data: data, overrideBehavior: { _, _ in .emptyRange })
+        defer { server.stop() }
+        let source = ChunkedHTTPMediaSource(url: server.url,
+            cacheConfig: .init(prefetchFullTrack: false, expectedByteCount: Int64(data.count)))
+        defer { source.close() }
+        XCTAssertEqual(source.seek(offset: 4096, whence: SEEK_SET), 4096)
+        var byte: UInt8 = 0
+        XCTAssertEqual(source.read(into: &byte, maxBytes: 1), -1)
+    }
+
+    func testUserSeekCanReconnectAfterExhaustedNetworkRetries() throws {
+        let data = Data(repeating: 42, count: 65536)
+        let server = try LocalRangeHTTPServer(data: data, overrideBehavior: { _, start in
+            start == 0 ? .dropConnection : .normal
+        })
+        defer { server.stop() }
+        let source = ChunkedHTTPMediaSource(url: server.url,
+            cacheConfig: .init(prefetchFullTrack: false, expectedByteCount: Int64(data.count)))
+        defer { source.close() }
+        var byte: UInt8 = 0
+        XCTAssertEqual(source.read(into: &byte, maxBytes: 1), -1)
+        source.interrupt(forEpoch: 1)
+        source.clearInterrupt(epoch: 1)
+        XCTAssertEqual(source.seek(offset: 4096, whence: SEEK_SET), 4096)
+        XCTAssertEqual(source.read(into: &byte, maxBytes: 1), 1)
+        XCTAssertEqual(byte, 42)
+    }
+
+    func testTransientCellularDropRecoversAcrossFourFailuresWithoutError() throws {
+        // 2.5 MB payload spanning two 1.5 MB cellular chunks.
+        let payloadSize = 2_560 * 1024
+        let payload = Data((0..<payloadSize).map { UInt8($0 & 0xFF) })
+        let firstChunkLimit = 1_536 * 1024
+        let dropLock = NSLock()
+        let droppedAttempts = TestCounterBox()
+
+        let server = try LocalRangeHTTPServer(data: payload, overrideBehavior: { _, start in
+            guard start >= firstChunkLimit else { return .normal }
+            let attempt = dropLock.withLock { () -> Int in
+                droppedAttempts.value += 1
+                return droppedAttempts.value
+            }
+            return attempt <= 3 ? .dropConnection : .normal
+        })
+        defer { server.stop() }
+
+        let source = ChunkedHTTPMediaSource(
+            url: server.url,
+            cacheConfig: .init(prefetchFullTrack: false, expectedByteCount: Int64(payload.count))
+        )
+        defer { source.close() }
+
+        XCTAssertEqual(source.seek(offset: Int64(firstChunkLimit), whence: SEEK_SET), Int64(firstChunkLimit))
+        var scratch = [UInt8](repeating: 0, count: 4096)
+        let readCount = scratch.withUnsafeMutableBufferPointer { buf in
+            source.read(into: buf.baseAddress!, maxBytes: buf.count)
+        }
+        XCTAssertEqual(readCount, 4096, "ChunkedHTTPMediaSource must recover after 3 consecutive transient drops")
+        XCTAssertEqual(Data(scratch), payload[firstChunkLimit..<(firstChunkLimit + 4096)])
+    }
 }
 
 private final class SendableHeapToken: Sendable {}
+
+private final class TestCounterBox: @unchecked Sendable {
+    var value = 0
+}
 
 private final class TestStateBox: @unchecked Sendable {
     private let lock = NSLock()
@@ -564,6 +900,14 @@ private final class TestStateBox: @unchecked Sendable {
 }
 
 private final class LocalRangeHTTPServer: @unchecked Sendable {
+    enum OverrideBehavior: Sendable {
+        case normal
+        case status(Int)
+        case shortBody
+        case emptyRange
+        case dropConnection
+    }
+
     private let listener: NWListener
     private let queue = DispatchQueue(label: "test.range.http")
     private let data: Data
@@ -571,6 +915,7 @@ private final class LocalRangeHTTPServer: @unchecked Sendable {
     private let bytesPerChunk: Int
     private let chunkDelayMs: Int
     private let omitTotalLength: Bool
+    private let overrideBehavior: (@Sendable (Int, Int) -> OverrideBehavior)?
     private let lock = NSLock()
     private var _requestCount = 0
     private var _completedRequestCount = 0
@@ -579,12 +924,20 @@ private final class LocalRangeHTTPServer: @unchecked Sendable {
     var completedRequestCount: Int { lock.withLock { _completedRequestCount } }
     private(set) var url: URL = URL(string: "http://127.0.0.1:0/audio")!
 
-    init(data: Data, latencyMs: Int = 0, bytesPerChunk: Int = 0, chunkDelayMs: Int = 0, omitTotalLength: Bool = false) throws {
+    init(
+        data: Data,
+        latencyMs: Int = 0,
+        bytesPerChunk: Int = 0,
+        chunkDelayMs: Int = 0,
+        omitTotalLength: Bool = false,
+        overrideBehavior: (@Sendable (Int, Int) -> OverrideBehavior)? = nil
+    ) throws {
         self.data = data
         self.latencyMs = latencyMs
         self.bytesPerChunk = bytesPerChunk
         self.chunkDelayMs = chunkDelayMs
         self.omitTotalLength = omitTotalLength
+        self.overrideBehavior = overrideBehavior
         self.listener = try NWListener(using: .tcp, on: .any)
         let ready = DispatchSemaphore(value: 0)
         listener.stateUpdateHandler = { state in
@@ -611,7 +964,10 @@ private final class LocalRangeHTTPServer: @unchecked Sendable {
                 conn.cancel()
                 return
             }
-            self.lock.withLock { self._requestCount += 1 }
+            let reqIndex = self.lock.withLock { () -> Int in
+                self._requestCount += 1
+                return self._requestCount
+            }
 
             var start = 0
             var end = self.data.count - 1
@@ -623,6 +979,32 @@ private final class LocalRangeHTTPServer: @unchecked Sendable {
                     let parts = spec.split(separator: "-", omittingEmptySubsequences: false)
                     if let s = parts.first.flatMap({ Int($0) }) { start = s }
                     if parts.count > 1, let e = Int(parts[1]) { end = min(e, self.data.count - 1) }
+                }
+            }
+
+            if let behavior = self.overrideBehavior?(reqIndex, start) {
+                switch behavior {
+                case .normal:
+                    break
+                case .shortBody:
+                    let header = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+                    conn.send(content: Data(header.utf8) + self.data.prefix(self.data.count / 2),
+                              completion: .contentProcessed { _ in conn.cancel() })
+                    return
+                case .emptyRange:
+                    let header = "HTTP/1.1 206 Partial Content\r\nContent-Length: 0\r\nContent-Range: bytes \(start)-\(end)/\(self.data.count)\r\nConnection: close\r\n\r\n"
+                    conn.send(content: Data(header.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                    return
+                case .dropConnection:
+                    conn.cancel()
+                    return
+                case .status(let code):
+                    let errHeader = "HTTP/1.1 \(code) Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    conn.send(content: Data(errHeader.utf8), completion: .contentProcessed { _ in
+                        self.lock.withLock { self._completedRequestCount += 1 }
+                        conn.cancel()
+                    })
+                    return
                 }
             }
 

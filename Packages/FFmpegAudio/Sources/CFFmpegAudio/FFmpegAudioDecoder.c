@@ -14,6 +14,7 @@
 #include <math.h>
 
 #define FF_IO_BUFFER_SIZE (32 * 1024)
+#define FF_MAX_CONSECUTIVE_DECODE_ERRORS 64
 
 struct FFAudioDecoder {
     AVFormatContext *fmt_ctx;
@@ -55,6 +56,8 @@ struct FFAudioDecoder {
     bool draining_codec;
     bool draining_resampler;
     bool has_pending_packet;
+    bool has_decoded_frame;
+    int consecutive_decode_errors;
 
     atomic_int interrupted;
 };
@@ -137,6 +140,8 @@ static void close_internal(FFAudioDecoder *decoder) {
     decoder->draining_codec = false;
     decoder->draining_resampler = false;
     decoder->has_pending_packet = false;
+    decoder->has_decoded_frame = false;
+    decoder->consecutive_decode_errors = 0;
 }
 
 FFAudioDecoder *ff_audio_create(void) {
@@ -189,17 +194,55 @@ static int configure_resampler(
     enum AVSampleFormat effective_fmt = (in_sample_fmt != AV_SAMPLE_FMT_NONE) ? in_sample_fmt : AV_SAMPLE_FMT_FLTP;
 
     AVChannelLayout out_ch_layout = {0};
-    av_channel_layout_default(&out_ch_layout, decoder->out_channels);
-
     AVChannelLayout resolved_in_layout = {0};
+    AVChannelLayout swr_in_layout = {0};
+    bool has_custom_matrix = false;
+    double mix_matrix[4 * 2] = { 0 };
+
     if (in_layout && in_layout->nb_channels > 0) {
         int copy_ret = av_channel_layout_copy(&resolved_in_layout, in_layout);
         if (copy_ret < 0) {
-            av_channel_layout_uninit(&out_ch_layout);
             return copy_ret;
         }
     } else {
         av_channel_layout_default(&resolved_in_layout, 2);
+    }
+
+    if (decoder->out_channels == 4) {
+        out_ch_layout.order = AV_CHANNEL_ORDER_UNSPEC;
+        out_ch_layout.nb_channels = 4;
+        if (resolved_in_layout.nb_channels == 4) {
+            swr_in_layout.order = AV_CHANNEL_ORDER_UNSPEC;
+            swr_in_layout.nb_channels = 4;
+        } else if (resolved_in_layout.nb_channels == 2) {
+            swr_in_layout.order = AV_CHANNEL_ORDER_UNSPEC;
+            swr_in_layout.nb_channels = 2;
+            has_custom_matrix = true;
+            // ch0 -> accL, ch1 -> accR, ch2/ch3 (vocals) -> silence
+            mix_matrix[0 * 2 + 0] = 1.0;
+            mix_matrix[1 * 2 + 1] = 1.0;
+        } else if (resolved_in_layout.nb_channels == 1) {
+            swr_in_layout.order = AV_CHANNEL_ORDER_UNSPEC;
+            swr_in_layout.nb_channels = 1;
+            has_custom_matrix = true;
+            // Mono input -> both accompaniment channels, vocals silent
+            mix_matrix[0] = 1.0;
+            mix_matrix[1] = 1.0;
+        } else {
+            int copy_ret = av_channel_layout_copy(&swr_in_layout, &resolved_in_layout);
+            if (copy_ret < 0) {
+                av_channel_layout_uninit(&resolved_in_layout);
+                return copy_ret;
+            }
+        }
+    } else {
+        av_channel_layout_default(&out_ch_layout, decoder->out_channels);
+        int copy_ret = av_channel_layout_copy(&swr_in_layout, &resolved_in_layout);
+        if (copy_ret < 0) {
+            av_channel_layout_uninit(&out_ch_layout);
+            av_channel_layout_uninit(&resolved_in_layout);
+            return copy_ret;
+        }
     }
 
     SwrContext *new_swr = NULL;
@@ -208,18 +251,28 @@ static int configure_resampler(
         &out_ch_layout,
         AV_SAMPLE_FMT_FLT,
         decoder->out_sample_rate,
-        &resolved_in_layout,
+        &swr_in_layout,
         effective_fmt,
         effective_rate,
         0,
         NULL
     );
     av_channel_layout_uninit(&out_ch_layout);
+    av_channel_layout_uninit(&swr_in_layout);
 
     if (ret < 0 || !new_swr) {
         av_channel_layout_uninit(&resolved_in_layout);
         if (new_swr) swr_free(&new_swr);
         return ret < 0 ? ret : AVERROR(ENOMEM);
+    }
+
+    if (has_custom_matrix) {
+        ret = swr_set_matrix(new_swr, mix_matrix, resolved_in_layout.nb_channels);
+        if (ret < 0) {
+            av_channel_layout_uninit(&resolved_in_layout);
+            swr_free(&new_swr);
+            return ret;
+        }
     }
 
     ret = swr_init(new_swr);
@@ -428,6 +481,8 @@ int ff_audio_seek(FFAudioDecoder *decoder, double target_seconds) {
     decoder->eof_reached = false;
     decoder->draining_codec = false;
     decoder->draining_resampler = false;
+    decoder->consecutive_decode_errors = 0;
+    decoder->has_decoded_frame = false;
     decoder->has_seek_target = target_seconds > 0.0;
     decoder->target_seek_seconds = target_seconds;
     decoder->current_pts_seconds = target_seconds;
@@ -481,6 +536,8 @@ static int decode_next_frame_into_staging(FFAudioDecoder *decoder) {
 
         int ret = avcodec_receive_frame(decoder->codec_ctx, decoder->frame);
         if (ret == 0) {
+            decoder->consecutive_decode_errors = 0;
+            decoder->has_decoded_frame = true;
             int frame_rate = decoder->frame->sample_rate > 0
                 ? decoder->frame->sample_rate
                 : (decoder->codec_ctx->sample_rate > 0 ? decoder->codec_ctx->sample_rate : decoder->out_sample_rate);
@@ -596,7 +653,27 @@ static int decode_next_frame_into_staging(FFAudioDecoder *decoder) {
             return FF_AUDIO_EOF;
         }
         if (ret != AVERROR(EAGAIN)) {
-            return FF_AUDIO_ERROR;
+            if (ret == AVERROR(ENOMEM)) {
+                return FF_AUDIO_ERROR;
+            }
+            if (decoder->draining_codec) {
+                int flush_status = flush_resampler_into_staging(decoder);
+                if (flush_status == FF_AUDIO_OK) {
+                    return FF_AUDIO_OK;
+                }
+                if (flush_status == FF_AUDIO_ERROR) {
+                    return FF_AUDIO_ERROR;
+                }
+                decoder->eof_reached = true;
+                return FF_AUDIO_EOF;
+            }
+            // Trailing non-audio bytes (e.g. ID3v1/APEv2 tags or zero padding appended to FLAC)
+            // can be bundled with the final valid frame and surface as AVERROR_INVALIDDATA here.
+            // Skip recoverable frame errors up to a cap and proceed to the next packet / EOF.
+            decoder->consecutive_decode_errors++;
+            if (decoder->consecutive_decode_errors > FF_MAX_CONSECUTIVE_DECODE_ERRORS) {
+                return FF_AUDIO_ERROR;
+            }
         }
 
         if (decoder->has_pending_packet) {
@@ -636,6 +713,16 @@ static int decode_next_frame_into_staging(FFAudioDecoder *decoder) {
                 if (atomic_load_explicit(&decoder->interrupted, memory_order_acquire) != 0 || ret == AVERROR_EXIT) {
                     return FF_AUDIO_INTERRUPTED;
                 }
+                // If the underlying I/O stream reached clean EOF without an I/O error
+                // (e.g. malformed trailing container bytes after valid audio), drain cleanly.
+                if (decoder->has_decoded_frame
+                    && decoder->avio_ctx
+                    && decoder->avio_ctx->eof_reached
+                    && decoder->avio_ctx->error == 0) {
+                    decoder->draining_codec = true;
+                    avcodec_send_packet(decoder->codec_ctx, NULL);
+                    break;
+                }
                 return FF_AUDIO_ERROR;
             }
             if (decoder->packet->stream_index != decoder->audio_stream_index) {
@@ -650,7 +737,11 @@ static int decode_next_frame_into_staging(FFAudioDecoder *decoder) {
             }
             av_packet_unref(decoder->packet);
             if (send_ret < 0) {
-                // Skip corrupt packet and keep decoding
+                // Skip corrupt packet and keep decoding up to a bounded cap.
+                decoder->consecutive_decode_errors++;
+                if (decoder->consecutive_decode_errors > FF_MAX_CONSECUTIVE_DECODE_ERRORS) {
+                    return FF_AUDIO_ERROR;
+                }
                 continue;
             }
             break;
@@ -675,6 +766,15 @@ int ff_audio_read_pcm(
             return FF_AUDIO_EOF;
         }
         int status = decode_next_frame_into_staging(decoder);
+        if (status == FF_AUDIO_EOF) {
+            // Check after draining delayed frames. Bitrate estimates are unreliable for VBR and trailing tags.
+            AVStream *stream = decoder->fmt_ctx->streams[decoder->audio_stream_index];
+            if ((decoder->avio_ctx && decoder->avio_ctx->error < 0 && decoder->avio_ctx->error != AVERROR_EOF)
+                || (stream->duration > 0 && decoder->fmt_ctx->duration_estimation_method != AVFMT_DURATION_FROM_BITRATE
+                    && decoder->duration_seconds - decoder->current_pts_seconds > 2.0)) {
+                return FF_AUDIO_ERROR;
+            }
+        }
         if (status != FF_AUDIO_OK) {
             return status;
         }
@@ -987,6 +1087,8 @@ struct FFStreamRenderControl {
     _Atomic uint32_t flags;
     _Atomic uint32_t pending_events;
     _Atomic uint32_t volume_bits;
+    _Atomic uint32_t vocal_volume_bits;
+    _Atomic uint32_t smoothed_vocal_volume_bits;
     _Atomic uint64_t progress_bits;
     _Atomic uint64_t duration_bits;
     _Atomic uint64_t exact_end_host_time;
@@ -1001,6 +1103,8 @@ FFStreamRenderControl *ff_render_control_create(void) {
     atomic_init(&ctrl->flags, 0);
     atomic_init(&ctrl->pending_events, 0);
     atomic_init(&ctrl->volume_bits, ff_float_to_bits(1.0f));
+    atomic_init(&ctrl->vocal_volume_bits, ff_float_to_bits(1.0f));
+    atomic_init(&ctrl->smoothed_vocal_volume_bits, ff_float_to_bits(1.0f));
     atomic_init(&ctrl->progress_bits, ff_double_to_bits(0.0));
     atomic_init(&ctrl->duration_bits, ff_double_to_bits(0.0));
     atomic_init(&ctrl->exact_end_host_time, 0);
@@ -1058,6 +1162,29 @@ float ff_render_control_get_volume(const FFStreamRenderControl *ctrl) {
 void ff_render_control_set_volume(FFStreamRenderControl *ctrl, float volume) {
     if (!ctrl) return;
     atomic_store_explicit(&ctrl->volume_bits, ff_float_to_bits(volume), memory_order_release);
+}
+
+float ff_render_control_get_vocal_volume(const FFStreamRenderControl *ctrl) {
+    return ctrl ? ff_bits_to_float(atomic_load_explicit(&ctrl->vocal_volume_bits, memory_order_acquire)) : 1.0f;
+}
+
+void ff_render_control_set_vocal_volume(FFStreamRenderControl *ctrl, float volume) {
+    if (!ctrl) return;
+    atomic_store_explicit(&ctrl->vocal_volume_bits, ff_float_to_bits(volume), memory_order_release);
+}
+
+float ff_render_control_get_smoothed_vocal_volume(const FFStreamRenderControl *ctrl) {
+    return ctrl ? ff_bits_to_float(atomic_load_explicit(&ctrl->smoothed_vocal_volume_bits, memory_order_relaxed)) : 1.0f;
+}
+
+void ff_render_control_set_smoothed_vocal_volume(FFStreamRenderControl *ctrl, float volume) {
+    if (!ctrl) return;
+    atomic_store_explicit(&ctrl->smoothed_vocal_volume_bits, ff_float_to_bits(volume), memory_order_relaxed);
+}
+
+void ff_render_control_reset_smoothed_vocal_volume(FFStreamRenderControl *ctrl, float volume) {
+    if (!ctrl) return;
+    atomic_store_explicit(&ctrl->smoothed_vocal_volume_bits, ff_float_to_bits(volume), memory_order_release);
 }
 
 double ff_render_control_get_progress(const FFStreamRenderControl *ctrl) {

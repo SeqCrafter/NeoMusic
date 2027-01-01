@@ -14,7 +14,7 @@ Apple 原生交互 · 落雪音乐源播放 · 本地与在线歌单 · 沉浸�
 
 [![Release](https://img.shields.io/github/v/release/Fab1e2000/NeoMusic?style=flat-square&color=E53757&label=release)](https://github.com/Fab1e2000/NeoMusic/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/Fab1e2000/NeoMusic/total?style=flat-square&color=E53757)](https://github.com/Fab1e2000/NeoMusic/releases)
-[![iOS / iPadOS 27+](https://img.shields.io/badge/iOS%20%2F%20iPadOS-27%2B-111111?style=flat-square&logo=apple&logoColor=white)](#安装)
+[![iOS / iPadOS 26+](https://img.shields.io/badge/iOS%20%2F%20iPadOS-26%2B-111111?style=flat-square&logo=apple&logoColor=white)](#安装)
 [![Swift 6](https://img.shields.io/badge/Swift-6-F05138?style=flat-square&logo=swift&logoColor=white)](https://www.swift.org)
 [![SwiftUI](https://img.shields.io/badge/UI-SwiftUI-0A84FF?style=flat-square&logo=swiftui)](https://developer.apple.com/xcode/swiftui/)
 [![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0-8A8F98?style=flat-square)](LICENSE)
@@ -59,6 +59,7 @@ Apple 原生交互 · 落雪音乐源播放 · 本地与在线歌单 · 沉浸�
 ### 发现与搜索
 
 - **内置搜索与热门搜索**：无需登录即可搜索酷我音乐、QQ音乐、酷狗音乐与咪咕音乐的歌曲，获取封面与歌词，首页展示热门搜索与音乐源状态
+- **自动续播与相似歌曲**：根据队尾曲目、最近播放或喜爱歌曲，在已启用的落雪源支持的目录中搜索，按曲名与歌手去重。推荐只在本机筛选，搜索词会发送至对应平台
 - **最近搜索与分页**：搜索页保留最近搜索记录，支持下拉刷新与加载更多
 
 ### 本地曲库
@@ -69,8 +70,9 @@ Apple 原生交互 · 落雪音乐源播放 · 本地与在线歌单 · 沉浸�
 ### 沉浸式播放与歌词
 
 - **原生播放体验**：底部悬浮迷你播放器与全屏播放器共用播放队列，支持逐行高亮歌词、播放历史，以及锁屏与灵动岛控制播放与收藏红心
+- **逐字歌词**：支持音乐源返回的逐字时间、翻译和 TTML 歌词，播放页自动隐藏匹配的制作人员信息。旧版已导入的歌词仍优先读取。新版本的本地歌曲可使用与音频同目录的同名 `.lrc` 文件或内嵌歌词
 - **横屏双栏歌词**：轻点迷你播放器打开歌词，再横置手机，专辑封面与逐行高亮歌词会自动左右分栏呈现
-- **沉浸模式与 AutoMix**：在设置页开启「沉浸模式」（默认关闭）后，专辑、歌单与播放器封面将铺满顶部（iPad 宽屏下专辑与歌单保持分栏头图布局，全屏播放器呈现沉浸封面）；开启 AutoMix 后，具备分析数据的曲目可按节拍自然衔接
+- **沉浸模式与 AutoMix**：在设置页开启「沉浸模式」（默认关闭）后，专辑、歌单与播放器封面将铺满顶部（iPad 宽屏下专辑与歌单保持分栏头图布局，全屏播放器呈现沉浸封面）；开启 AutoMix 后，具备分析数据的曲目可按节拍自然衔接。非蜂窝网络下，符合条件的落雪曲目会复用播放流临时文件做端侧分析，文件不完整或超出限制时仍可正常播放
 
 ### 主屏幕与系统外观
 
@@ -81,7 +83,7 @@ Apple 原生交互 · 落雪音乐源播放 · 本地与在线歌单 · 沉浸�
 
 ## 运行环境
 
-- iOS 27.0 或更高版本的 iPhone，以及 iPadOS 27.0 或更高版本的 iPad
+- iOS 26.0 或更高版本的 iPhone，以及 iPadOS 26.0 或更高版本的 iPad
 - 安装到真机：可用于签名的 Apple ID 或开发者账号
 - 从源码构建：Xcode 27.1 或更高版本、Swift 6、[XcodeGen](https://github.com/yonaskolb/XcodeGen)
 
@@ -130,6 +132,8 @@ open NeoMusic.xcodeproj
 
 使用开发工作区构建受影响的 target。若问题只在独立工程中出现，用 `NeoMusic.xcodeproj` 复验并记录锁定的 FrontAM 版本。仅修改文档时核对内容和链接即可。
 
+运行 `bash scripts/verify.sh` 可检查模块边界与第三方声明，并执行 FFmpegAudio 测试、应用单测和 iPhone 界面测试。可用 `audio`、`app`、`ui` 分别验证，也可用 `bash scripts/verify.sh ipad` 单独运行 iPad 界面测试。脚本会自动选择模拟器，也支持指定 `SIMULATOR_UDID`。
+
 在线层已迁移为 `Core/LxMusic` 中的落雪音乐源引擎（JavaScriptCore 执行脚本 + 内置搜索目录）。验证重点：
 
 - 在「设置 → 音乐源」导入一个 LX Music 自定义源脚本，确认状态为可用并显示支持的平台与音质
@@ -159,6 +163,9 @@ python3 scripts/check-vendor-notices.py
 | 文档 | 内容 |
 | --- | --- |
 | [底栏配色记录](docs/Uneed2no.md) | 歌单封面缩放时的底栏配色与对照帧记录 |
+| [在线 AutoMix](docs/automix-shared-stream.md) | 落雪播放流复用、分析限制与临时文件清理 |
+| [iPad 播放器](docs/ipad-player-layout.md) | 宽屏布局与交互验收 |
+| [iPhone 横屏播放器](docs/phone-landscape-player.md) | 旋转、歌词与队列验收 |
 | [项目规范](AGENTS.md) | 交互准则、构建约定与协作说明 |
 
 ## 免责声明与许可

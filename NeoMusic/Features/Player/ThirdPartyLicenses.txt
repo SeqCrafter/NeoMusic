@@ -1053,3 +1053,14 @@ specific requirements.
 if any, to sign a "copyright disclaimer" for the program, if necessary.
 For more information on this, and how to apply and follow the GNU AGPL, see
 <https://www.gnu.org/licenses/>.
+
+NeriPlayer — lyric credit and notice filtering (GPL-3.0)
+Upstream: https://github.com/cwuom/NeriPlayer/tree/8b6764d71682d5d51554f07d2380915e7720ffc9/modules/lyrics
+Authors: cwuom and NeriPlayer contributors
+Sources: src/main/java/moe/ouom/neriplayer/lyrics/parser/LyricCreditFilter.kt
+         src/test/java/moe/ouom/neriplayer/lyrics/parser/LyricCreditFilterTest.kt
+Swift port by FrontAMPlayer, 2026-12-31. See GPL-3.0.txt.
+https://github.com/Fab1e2000/FrontAM/blob/1deeb57bd378f963ca1ebb6f8403c69f0b4598b1/Sources/FrontAMPlayer/Lyrics/LyricsCreditFilter.swift
+NeoMusic adapts this filter in Core/Lyrics for compatibility with FrontAM
+0.5.1. Timing alignment and display filtering use the original row indices.
+The filter also recognizes structured JSON metadata.

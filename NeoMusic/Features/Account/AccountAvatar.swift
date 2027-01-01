@@ -36,11 +36,12 @@ extension EnvironmentValues {
 
 struct AccountButton: View {
     @Environment(LxSourceStore.self) private var sources
+    @Environment(\.openAccountPage) private var openAccountPage
     @Environment(\.colorScheme) private var colorScheme
     @State private var isPresented = false
 
     var body: some View {
-        Button { isPresented = true } label: {
+        Button { if !openAccountPage() { isPresented = true } } label: {
             AccountAvatar(size: 36, enabledCount: sources.enabledScripts.count)
         }
         .buttonStyle(.plain)
@@ -57,13 +58,14 @@ struct AccountButton: View {
 
 struct SidebarAccountFooter: View {
     @Environment(LxSourceStore.self) private var sources
+    @Environment(\.openAccountPage) private var openAccountPage
     @Environment(\.colorScheme) private var colorScheme
     @State private var isPresented = false
 
     var body: some View {
-        Button { isPresented = true } label: {
+        Button { if !openAccountPage() { isPresented = true } } label: {
             HStack(spacing: 10) {
-                AccountAvatar(size: 30, enabledCount: sources.enabledScripts.count)
+                AccountAvatar(size: 32, enabledCount: sources.enabledScripts.count)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("音乐源")
                         .font(.subheadline.weight(.medium))
@@ -76,13 +78,14 @@ struct SidebarAccountFooter: View {
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
-            .background(.regularMaterial)
+            .padding(.leading, 22)
+            .padding(.trailing, 16)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+            .background(.bar, ignoresSafeAreaEdges: .bottom)
             .overlay(alignment: .top) {
                 Rectangle()
-                    .fill(Color.primary.opacity(0.08))
+                    .fill(Color(uiColor: .separator).opacity(0.35))
                     .frame(height: 0.5)
             }
             .contentShape(.rect)

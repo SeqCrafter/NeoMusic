@@ -32,8 +32,12 @@ import Foundation
     var effects: AutoMixEffects? { localNode?.effects ?? streamEffects }
     private(set) var localNode: LocalFilePlaybackNode?
     private(set) var source: URL?
+    private var channelMix: PlaybackChannelMix = .standard
+    private var pendingVocalLevel: Float?
     private var streamCacheConfig: StreamCacheConfiguration?
     private var initialPosition: Double?
+    private var pausedPosition: Double?
+    private var currentSeekAnchor: Double = 0
     private var wantsPlayback = false
     private var finishedPosition: Double?
     private var readiness: [UUID: CheckedContinuation<Void, Error>] = [:]
@@ -56,10 +60,34 @@ import Foundation
         return audio?.state == .playing ? 1 : 0
     }
 
-    var currentPlaybackTime: Double? {
-        if let localNode { return localNode.currentTime }
+    var enginePlaybackTime: Double? {
+        if let localNode { return localNode.engineTime }
         guard !isLoading else { return nil }
         return finishedPosition ?? audio?.progress
+    }
+
+    var currentPlaybackTime: Double? {
+        if let localNode { return localNode.currentTime }
+        if let pausedPosition { return pausedPosition }
+        guard !isLoading else { return nil }
+        if let finishedPosition { return finishedPosition }
+        // Decoder state can change before the renderer drains or stops.
+        guard wantsPlayback else { return audio.map { max(currentSeekAnchor, $0.progress) } }
+        let (raw, lead): (Double?, Double) = graph.withEngineLock {
+            (audio?.progress, graph.bufferedLeadSeconds)
+        }
+        guard let raw else { return nil }
+        return max(currentSeekAnchor, raw - lead)
+    }
+
+    var audibleStart: Double {
+        localNode?.audibleStart ?? currentSeekAnchor
+    }
+
+    func inheritAudibleStart(from outgoing: StreamingPlaybackDeck) {
+        // Queued samples before the incoming segment still belong to this song.
+        currentSeekAnchor = outgoing.audibleStart
+        localNode?.audibleStart = currentSeekAnchor
     }
 
     var playbackDuration: Double? {
@@ -104,7 +132,7 @@ import Foundation
         guard rate > 0, let audio else { return nil }
         if let exact = audio.exactEndHostTime { return exact }
         if let estimated = audio.estimatedEndHostTime { return estimated }
-        guard let pos = currentPlaybackTime, let dur = playbackDuration,
+        guard let pos = enginePlaybackTime, let dur = playbackDuration,
               dur > pos, let anchor = graph.currentHostTime else { return nil }
         return anchor + AVAudioTime.hostTime(forSeconds: dur - pos)
     }
@@ -115,7 +143,7 @@ import Foundation
             guard let end = localNode.exactEndHostTime(), let duration = localNode.duration else { return nil }
             return Self.hostTime(forPlaybackTime: targetTime, localEndHostTime: end, localDuration: duration)
         }
-        guard rate > 0, let pos = currentPlaybackTime,
+        guard rate > 0, let pos = enginePlaybackTime,
               let anchor = graph.currentHostTime else { return nil }
         return Self.hostTime(forPlaybackTime: targetTime, streamElapsed: pos, anchorHostTime: anchor)
     }
@@ -144,24 +172,58 @@ import Foundation
         renderGate?.updateStartHostTime(hostTime)
     }
 
-    func load(url: URL, position: Double = 0) {
+    var activeVocalLevel: Float? {
+        audio?.vocalVolume ?? pendingVocalLevel
+    }
+
+    func setVocalLevel(_ level: Float) {
+        let clamped = level.isFinite ? min(max(level, 0), 1) : 1.0
+        pendingVocalLevel = clamped
+        audio?.vocalVolume = clamped
+    }
+
+    func load(url: URL, position: Double = 0, channelMix: PlaybackChannelMix = .standard, streamCache: OnlineStreamCachePlan? = nil) {
         clear()
         source = url
+        self.channelMix = channelMix
+        if case .fourChannelSingAlong(let initialLevel) = channelMix {
+            pendingVocalLevel = initialLevel.isFinite ? min(max(initialLevel, 0), 1) : 1.0
+        }
+        streamCacheConfig = streamCache.map { plan in
+            StreamCacheConfiguration(
+                makePartialFileURL: plan.makePartialFileURL,
+                prefetchFullTrack: true,
+                maximumCacheBytes: plan.maximumBytes,
+                onComplete: plan.onComplete
+            )
+        }
         itemID = UUID()
         initialPosition = max(0, position)
+        currentSeekAnchor = max(0, position)
         isLoading = true
         operation = "load"
         operationStarted = ProcessInfo.processInfo.systemUptime
         AppLogger.playback.notice("stream.load.request")
         let identity = itemID
 
-        if url.isFileURL {
+        if url.isFileURL && channelMix == .standard {
             preparation = Task { [weak self] in
                 await Task.yield()
                 guard !Task.isCancelled, let self, self.itemID == identity else { return }
                 self.preparation = nil
+                let file: AVAudioFile
                 do {
-                    let file = try AVAudioFile(forReading: url)
+                    file = try AVAudioFile(forReading: url)
+                } catch {
+                    if FileManager.default.fileExists(atPath: url.path) {
+                        AppLogger.playback.notice("stream.local.fallback_ffmpeg")
+                        self.startFFmpegPlayback(url: url, identity: identity)
+                    } else {
+                        self.failPreparation(error)
+                    }
+                    return
+                }
+                do {
                     let startAt = self.initialPosition ?? 0
                     self.initialPosition = nil
                     let node = try LocalFilePlaybackNode(file: file, graph: self.graph, volume: self.volume, initialPosition: startAt)
@@ -189,64 +251,79 @@ import Foundation
         preparation = Task { [weak self] in
             guard !Task.isCancelled, let self, self.itemID == identity else { return }
             self.preparation = nil
-            let player = FFmpegStreamPlayer(
-                bufferSizeInSeconds: 8,
-                startupBufferSeconds: Self.startupBuffer
-            )
-            let renderFormat = player.renderAudioFormat
-            let nodeFormat = AVAudioFormat(
-                standardFormatWithSampleRate: renderFormat.sampleRate,
-                channels: renderFormat.channelCount
-            ) ?? renderFormat
-            let gate = StreamRenderGate(player: player, sourceFormat: renderFormat)
-            let node = Self.makeSourceNode(gate: gate, format: renderFormat)
-            node.volume = self.volume
-            do {
-                self.streamEffects = try self.graph.attachPlaybackNode(node, format: nodeFormat, volume: self.volume)
-                if self.streamEffects != nil { node.volume = 1 }
-            } catch {
-                self.failPreparation(error)
-                return
-            }
-            self.sourceNode = node
-            self.renderGate = gate
-            self.audio = player
-            player.volume = 1
-
-            let startAt = self.initialPosition ?? 0
-            self.initialPosition = nil
-
-            player.onStateChanged = { [weak self, weak player] newState in
-                Task { @PlaybackAudioActor [weak self, weak player] in
-                    guard let self, let player, self.audio === player else { return }
-                    self.handleStateChanged(player: player, newState: newState)
-                }
-            }
-            player.onFinished = { [weak self, weak player] progress in
-                Task { @PlaybackAudioActor [weak self, weak player] in
-                    guard let self, let player, self.audio === player else { return }
-                    self.handleDidFinishPlaying(progress: progress)
-                }
-            }
-            player.onError = { [weak self, weak player] error in
-                Task { @PlaybackAudioActor [weak self, weak player] in
-                    guard let self, let player, self.audio === player else { return }
-                    self.handleUnexpectedError(error)
-                }
-            }
-
-            if self.wantsPlayback {
-                guard self.startGraph() else { return }
-                gate.activate(startHostTime: 0)
-            }
-            self.observeStandbyBuffer(player)
-            player.play(
-                url: url,
-                initialPosition: startAt,
-                startPlaying: self.wantsPlayback,
-                cacheConfig: self.streamCacheConfig ?? .init()
-            )
+            self.startFFmpegPlayback(url: url, identity: identity)
         }
+    }
+
+    private func startFFmpegPlayback(url: URL, identity: UUID?) {
+        guard self.itemID == identity else { return }
+        let mixMode: FFmpegChannelMixMode = switch self.channelMix {
+        case .standard:
+            .stereo
+        case .fourChannelSingAlong(let initialLevel):
+            .fourChannelSingAlong(initialVocalLevel: self.pendingVocalLevel ?? initialLevel)
+        }
+        let player = FFmpegStreamPlayer(
+            bufferSizeInSeconds: 8,
+            startupBufferSeconds: Self.startupBuffer,
+            channelMixMode: mixMode
+        )
+        if let pendingVocal = self.pendingVocalLevel, self.channelMix != .standard {
+            player.vocalVolume = pendingVocal
+        }
+        let renderFormat = player.renderAudioFormat
+        let nodeFormat = AVAudioFormat(
+            standardFormatWithSampleRate: renderFormat.sampleRate,
+            channels: renderFormat.channelCount
+        ) ?? renderFormat
+        let gate = StreamRenderGate(player: player, sourceFormat: renderFormat, graph: self.graph)
+        let node = Self.makeSourceNode(gate: gate, format: renderFormat)
+        node.volume = self.volume
+        do {
+            self.streamEffects = try self.graph.attachPlaybackNode(node, format: nodeFormat, volume: self.volume)
+            if self.streamEffects != nil { node.volume = 1 }
+        } catch {
+            self.failPreparation(error)
+            return
+        }
+        self.sourceNode = node
+        self.renderGate = gate
+        self.audio = player
+        player.volume = 1
+
+        let startAt = self.initialPosition ?? 0
+        self.initialPosition = nil
+
+        player.onStateChanged = { [weak self, weak player] newState in
+            Task { @PlaybackAudioActor [weak self, weak player] in
+                guard let self, let player, self.audio === player else { return }
+                self.handleStateChanged(player: player, newState: newState)
+            }
+        }
+        player.onFinished = { [weak self, weak player] progress in
+            Task { @PlaybackAudioActor [weak self, weak player] in
+                guard let self, let player, self.audio === player else { return }
+                self.handleDidFinishPlaying(progress: progress)
+            }
+        }
+        player.onError = { [weak self, weak player] error in
+            Task { @PlaybackAudioActor [weak self, weak player] in
+                guard let self, let player, self.audio === player else { return }
+                self.handleUnexpectedError(error)
+            }
+        }
+
+        if self.wantsPlayback {
+            guard self.startGraph() else { return }
+            gate.activate(startHostTime: 0)
+        }
+        self.observeStandbyBuffer(player)
+        player.play(
+            url: url,
+            initialPosition: startAt,
+            startPlaying: self.wantsPlayback,
+            cacheConfig: self.streamCacheConfig ?? .init()
+        )
     }
 
     private func observeStandbyBuffer(_ player: FFmpegStreamPlayer) {
@@ -266,6 +343,7 @@ import Foundation
         audio?.onBufferedDurationChanged = nil
         isLoading = false
         audio?.volume = 1
+        AppLogger.playback.notice("stream.standby.ready elapsed_ms=\((ProcessInfo.processInfo.systemUptime - self.operationStarted) * 1000) buffered_s=\(self.audio?.bufferedDuration ?? 0)")
         finishReadiness(.success(()))
         onChange?()
     }
@@ -296,21 +374,37 @@ import Foundation
         }
         guard let audio else { return }
         audio.onBufferedDurationChanged = nil
+        if let pausedPosition {
+            seek(to: pausedPosition, scheduledHostTime: hostTime ?? 0)
+            return
+        }
         guard startGraph() else { return }
         renderGate?.activate(startHostTime: hostTime ?? 0)
         audio.resumeAfterSeek = true
-        if audio.state == .stopped { seek(to: 0) }
+        if audio.state == .stopped { seek(to: 0, scheduledHostTime: hostTime ?? 0) }
         audio.resume()
+        startStreamOutputIfReady()
     }
 
     @discardableResult
     private func startGraph() -> Bool {
         do {
-            try graph.startIfNeeded()
+            try graph.ensureEngineRunning()
             return true
         } catch {
             failPreparation(error)
             return false
+        }
+    }
+
+    // The decoder can still be buffering after play/resume. Prime only once it can render.
+    private func startStreamOutputIfReady() {
+        guard wantsPlayback, let audio, audio.state == .playing, !audio.isSeeking,
+              !graph.spatialOutput.isRunning else { return }
+        do {
+            try graph.startIfNeeded()
+        } catch {
+            failPreparation(error)
         }
     }
 
@@ -322,11 +416,11 @@ import Foundation
             if streamEffects == nil { sourceNode.volume = volume }
             if wantsPlayback, audio != nil {
                 renderGate?.deactivate()
-                if startGraph() { renderGate?.activate(startHostTime: 0) }
+                if startGraph() { resumeStreamRendering() }
             }
         } else if wantsPlayback, audio != nil {
             renderGate?.deactivate()
-            if startGraph() { renderGate?.activate(startHostTime: 0) }
+            if startGraph() { resumeStreamRendering() }
         }
     }
 
@@ -371,8 +465,13 @@ import Foundation
             return
         }
         if wantsPlayback, audio != nil, startGraph() {
-            renderGate?.activate(startHostTime: 0)
+            resumeStreamRendering()
         }
+    }
+
+    private func resumeStreamRendering() {
+        renderGate?.activate(startHostTime: 0)
+        startStreamOutputIfReady()
     }
 
     func attachAutoMixIfNeeded() {
@@ -380,7 +479,7 @@ import Foundation
         suspendForGraphReconfiguration()
         graph.stopForReconfiguration()
         attachAutoMixWhileStopped()
-        graph.engine.prepare()
+        graph.withEngineLock { graph.engine.prepare() }
         resumeAfterGraphReconfiguration()
     }
 
@@ -400,12 +499,23 @@ import Foundation
         return false
     }
 
-    func pause() {
+    func setOutputHeld(_ held: Bool) {
+        audio?.setOutputHeld(held)
+    }
+
+    func pause(at position: Double? = nil) {
         let wasPlaying = wantsPlayback
+        if wasPlaying, localNode == nil, finishedPosition == nil {
+            if let position, position.isFinite {
+                pausedPosition = max(0, position)
+            } else if graph.bufferedLeadSeconds > 0 {
+                pausedPosition = currentPlaybackTime
+            }
+        }
         wantsPlayback = false
         renderGate?.deactivate()
         if let localNode {
-            localNode.pause()
+            localNode.pause(at: position)
             onChange?()
             return
         }
@@ -417,8 +527,9 @@ import Foundation
         }
     }
 
-    func seek(to seconds: Double) {
+    func seek(to seconds: Double, scheduledHostTime: UInt64 = 0) {
         guard itemID != nil else { return }
+        pausedPosition = nil
         seekCount += 1
         operation = "seek"
         operationStarted = ProcessInfo.processInfo.systemUptime
@@ -429,13 +540,18 @@ import Foundation
             onChange?()
             return
         }
-        guard let audio else { initialPosition = seconds; return }
+        guard let audio else {
+            initialPosition = seconds
+            currentSeekAnchor = max(0, seconds)
+            return
+        }
         finishedPosition = nil
+        currentSeekAnchor = max(0, seconds)
         isLoading = true
         if (audio.state == .stopped || audio.state == .error), let source {
             if wantsPlayback {
                 guard startGraph() else { return }
-                renderGate?.activate(startHostTime: 0)
+                renderGate?.activate(startHostTime: scheduledHostTime)
             }
             observeStandbyBuffer(audio)
             audio.play(
@@ -447,7 +563,7 @@ import Foundation
         } else {
             if wantsPlayback {
                 guard startGraph() else { return }
-                renderGate?.activate(startHostTime: 0)
+                renderGate?.activate(startHostTime: scheduledHostTime)
             }
             audio.seek(to: seconds, resumeAfterSeek: wantsPlayback)
             observeStandbyBuffer(audio)
@@ -521,6 +637,7 @@ import Foundation
     }
 
     var autoMixDuration: Double? { stagedNode?.duration ?? localNode?.duration }
+    var autoMixSampleRate: Double? { stagedNode?.sampleRate ?? localNode?.sampleRate }
 
     func clear() {
         preparation?.cancel(); preparation = nil
@@ -544,8 +661,12 @@ import Foundation
         itemID = nil
         seekCount = 0
         source = nil
+        channelMix = .standard
+        pendingVocalLevel = nil
         streamCacheConfig = nil
         initialPosition = nil
+        pausedPosition = nil
+        currentSeekAnchor = 0
         finishedPosition = nil
         wantsPlayback = false
         isLoading = false
@@ -590,6 +711,7 @@ import Foundation
             }
             player.volume = 1
             if streamEffects == nil { sourceNode?.volume = volume }
+            startStreamOutputIfReady()
             finishReadiness(.success(()))
         case .paused:
             guard !player.isSeeking, player.state == .paused else { return }
@@ -650,13 +772,15 @@ private final class StandbyBufferNotification: @unchecked Sendable {
 final class StreamRenderGate: @unchecked Sendable {
     private let gate = FFAtomicRenderGate()
     private let player: FFmpegStreamPlayer
+    private let graph: SharedAudioGraph?
     private let sampleRate: Double
     private let bytesPerFrame: Int
     private let hostTicksPerSecond: Double
     private let secondsPerHostTick: Double
 
-    init(player: FFmpegStreamPlayer, sourceFormat: AVAudioFormat) {
+    init(player: FFmpegStreamPlayer, sourceFormat: AVAudioFormat, graph: SharedAudioGraph? = nil) {
         self.player = player
+        self.graph = graph
         self.sampleRate = max(1, sourceFormat.sampleRate)
         self.bytesPerFrame = max(1, Int(sourceFormat.streamDescription.pointee.mBytesPerFrame))
         var timebase = mach_timebase_info_data_t()
@@ -702,8 +826,27 @@ final class StreamRenderGate: @unchecked Sendable {
             Self.zeroBuffers(outputData)
             return noErr
         }
-        let hasValidHostTime = timestamp.pointee.mFlags.contains(.hostTimeValid)
-        let sliceStart = hasValidHostTime ? timestamp.pointee.mHostTime : 0
+        let hasValidHostTime: Bool
+        let sliceStart: UInt64
+        if timestamp.pointee.mFlags.contains(.hostTimeValid) {
+            hasValidHostTime = true
+            sliceStart = timestamp.pointee.mHostTime
+        } else {
+            if let mapped = graph?.currentRenderSliceHostTime() {
+                hasValidHostTime = true
+                sliceStart = mapped
+            } else if timestamp.pointee.mFlags.contains(.sampleTimeValid),
+                      let mapped = graph?.hostTime(
+                          forNodeSampleTime: AVAudioFramePosition(timestamp.pointee.mSampleTime.rounded()),
+                          sampleRate: sampleRate
+                      ) {
+                hasValidHostTime = true
+                sliceStart = mapped
+            } else {
+                hasValidHostTime = false
+                sliceStart = 0
+            }
+        }
         var skipFrames: AVAudioFrameCount = 0
         if targetHostTime > 0 {
             if hasValidHostTime {
@@ -717,6 +860,9 @@ final class StreamRenderGate: @unchecked Sendable {
                     let delaySeconds = Double(targetHostTime - sliceStart) * secondsPerHostTick
                     skipFrames = min(frameCount, AVAudioFrameCount((delaySeconds * sampleRate).rounded()))
                 }
+            } else if graph != nil, timestamp.pointee.mFlags.contains(.sampleTimeValid) {
+                Self.zeroBuffers(outputData)
+                return noErr
             } else {
                 gate.clearStartHostTime(matching: targetHostTime)
             }

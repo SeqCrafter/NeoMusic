@@ -285,6 +285,9 @@ final class LxMusicSourceTests: XCTestCase {
         XCTAssertEqual(resolved.url.absoluteString, "https://example.com/99/900150983cd24fb0d6963f7d28e17f72.mp3")
         var highOnly = song
         highOnly.qualities = [.flac]
+        let unexpectedFormat = try await store.musicURL(for: highOnly)
+        XCTAssertEqual(unexpectedFormat.playbackQuality, "MP3")
+        XCTAssertEqual(store.playbackQuality, .flac)
         do {
             _ = try await store.musicURL(for: highOnly, quality: .k128)
             XCTFail("Must not exceed the requested quality")
@@ -483,5 +486,156 @@ extension LxMusicSourceTests {
         XCTAssertTrue(LxMusicError.requestFailed("请求超时").actionablePlaybackMessage?.contains("超时") == true)
         XCTAssertTrue(LxMusicError.requestFailed("network failure").actionablePlaybackMessage?.contains("网络") == true)
         XCTAssertFalse(LxMusicError.requestFailed("private-value").actionablePlaybackMessage?.contains("private-value") == true)
+    }
+}
+
+extension LxMusicSourceTests {
+    @MainActor
+    func testLXAutoplayUsesEnabledCatalogsAndRegistersOnlyPlayableUniqueRecordings() async throws {
+        try await withTestSources { sources, script in
+            let defaults = autoplayTestDefaults()
+            let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let player = NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, defaults: defaults)
+            let container = AppContainer(albumDefaults: defaults, documents: root, store: root, player: player)
+            defer { player.shutdownPlayback() }
+            let registry = LxSongRegistry(url: root.appending(path: "registry.json"))
+            let seed = sample(.tx)
+            let next = sample(.kw, title: "下一首")
+            let unplayable = LxMusicSong.make(source: .tx, songmid: "low", name: "不支持的音质", singer: "甲",
+                               albumName: "", albumId: nil, duration: 20, artworkURL: nil, qualities: [.k128])
+            let alternate = LxMusicSong.make(source: .tx, songmid: "other", name: next.name, singer: next.singer,
+                                              albumName: "", albumId: nil, duration: 180, artworkURL: nil, qualities: [.k320])
+            registry.register([seed])
+            let lx = LxMusicIntegration(container: container, sources: sources, registry: registry, defaults: defaults)
+            lx.recommendationSearch = { _, targets in
+                XCTAssertEqual(targets, [.kw, .tx])
+                return [.success(.init(songs: [seed, next, alternate, unplayable, self.sample(.mg)], hasMore: false))]
+            }
+            let original = lx.item(for: seed)
+            player.play([original], from: "测试", shuffled: false)
+            XCTAssertTrue(container.supportsSimilarSongs?(original) == true)
+            player.toggleAutomaticContinuation()
+            await player.recommendationTask?.value
+            XCTAssertEqual(player.queue.map(\.id), [seed.id, next.id])
+            XCTAssertEqual(registry.song(id: next.id)?.musicInfo, next.musicInfo)
+            XCTAssertNil(registry.song(id: alternate.id))
+            XCTAssertNil(registry.song(id: unplayable.id))
+            let resolved = try await sources.musicURL(for: next)
+            XCTAssertEqual(resolved.quality, .k320)
+            XCTAssertTrue(container.librarySongs.isEmpty)
+            sources.setEnabled(script.id, enabled: false)
+            player.autoplayAvailabilityChanged()
+            XCTAssertFalse(player.canAutomaticallyContinue)
+            XCTAssertEqual(player.queue.map(\.id), [seed.id])
+            XCTAssertTrue(player.autoplayPreferred)
+            await registry.flush()
+        }
+    }
+
+    @MainActor
+    func testLXLibraryIncludesFavoritesAndPlaylistArtistsWithoutAddingSearchResults() throws {
+        let defaults = autoplayTestDefaults()
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let container = AppContainer(albumDefaults: defaults, documents: root, store: root)
+        defer { container.player.shutdownPlayback() }
+        let registry = LxSongRegistry(url: root.appending(path: "registry.json"))
+        let first = sample(.kw, title: "一")
+        let second = sample(.tx, title: "二")
+        registry.register([first, second, sample(.mg, title: "仅搜索", singer: "其他人")])
+        let lx = LxMusicIntegration(container: container, registry: registry, defaults: defaults)
+        lx.setOnlineFavorite(first.id, true)
+        let list = try XCTUnwrap(container.playlistLibrary.createPlaylist(named: "测试", artwork: .playlist, in: nil))
+        container.playlistLibrary.addSongs([lx.item(for: first), lx.item(for: second)], to: list.id)
+        XCTAssertEqual(Set(container.librarySongs.map(\.id)), [first.id, second.id])
+        XCTAssertEqual(container.librarySongs.count, 2)
+        let artist = try XCTUnwrap(container.libraryArtists.first { $0.name == first.singer })
+        XCTAssertFalse(artist.isDownloaded)
+        XCTAssertEqual(container.libraryArtist(artist.id)?.songs.count, 2)
+        let album = try XCTUnwrap(artist.albums.first)
+        XCTAssertEqual(container.libraryArtistAlbum(artist.id, albumID: album.id)?.songs.count, 2)
+        XCTAssertEqual(container.localArtistRoutes(for: lx.item(for: second)).first?.name, first.singer)
+        XCTAssertFalse(container.libraryArtists.contains { $0.name == "其他人" })
+    }
+
+    @MainActor
+    func testLXDiscoveryKeepsSavedSongMetadataAcrossCacheEvictionAndRelaunch() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "registry.json")
+        let defaults = autoplayTestDefaults()
+        let saved = [sample(.kw), sample(.tx), sample(.kg)]
+        let registry = LxSongRegistry(url: url)
+        registry.register(saved)
+        let container = AppContainer(albumDefaults: defaults, documents: root, store: root,
+            player: NowPlayingModel(queue: [], currentIndex: 0, isPlaying: false, defaults: defaults))
+        defer { container.player.shutdownPlayback() }
+        let lx = LxMusicIntegration(container: container, registry: registry, defaults: defaults)
+        lx.setOnlineFavorite(saved[0].id, true)
+        let list = try XCTUnwrap(container.playlistLibrary.createPlaylist(named: "测试", artwork: .playlist, in: nil))
+        container.playlistLibrary.addSongs([lx.item(for: saved[1])], to: list.id)
+        container.player.play([lx.item(for: saved[2])], from: "测试", shuffled: false)
+        let results = (0...600).map { index in
+            LxMusicSong.make(source: .mg, songmid: String(index), name: "搜索结果", singer: "测试",
+                             albumName: "", albumId: nil, duration: 90, artworkURL: nil, qualities: [.k320])
+        }
+        lx.remember(results)
+        await registry.flush()
+        let restored = LxSongRegistry(url: url)
+        for song in saved { XCTAssertEqual(restored.song(id: song.id), song) }
+        XCTAssertNil(restored.song(id: results[0].id))
+        XCTAssertEqual(restored.allSongs().count, 603)
+    }
+
+    @MainActor
+    func testLXScriptLyricsKeepWordTimingTranslationAndFilterCreditsOnlyForDisplay() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LxSourceStore(indexURL: root.appending(path: "index.json"), scriptDirectory: root.appending(path: "scripts"))
+        _ = try await store.importScript(text: #"""
+        /**
+         * @name Test timing
+         */
+        const {on,send,EVENT_NAMES} = lx
+        on(EVENT_NAMES.request, async () => ({
+          lyric: '[00:00.00]作词：甲\n[00:01.00]测试',
+          lxlyric: '[00:00.00]作词：甲\n[00:01.00]<00:01.00>测<00:01.50>试<00:02.00>',
+          tlyric: '[00:01.00]Test'
+        }))
+        send(EVENT_NAMES.inited,{sources:{kw:{name:'KW',type:'music',actions:['musicUrl','lyric'],qualitys:['320k']}}})
+        """#)
+        let registry = LxSongRegistry(url: root.appending(path: "registry.json"))
+        let song = sample(.kw)
+        registry.register([song])
+        let container = AppContainer(documents: root, store: root)
+        defer { container.player.shutdownPlayback() }
+        let lx = LxMusicIntegration(container: container, sources: store, registry: registry, defaults: autoplayTestDefaults())
+        await lx.connect()
+        let reader = container.referenceLibrary.reader
+        let raw = try await reader.load(trackID: song.id)
+        XCTAssertEqual(raw.lines.count, 2)
+        XCTAssertEqual(raw.lines.last?.words.map(\.start), [1, 1.5])
+        let display = try await reader.loadPlayerLyrics(trackID: song.id)
+        XCTAssertEqual(display.lines.map(\.text), ["测试"])
+        XCTAssertEqual(display.lines.first?.translation, "Test")
+    }
+
+    @MainActor
+    func testLXAutoMixRejectsIncompleteFileAndReleasesTemporaryAudio() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = LxAutoMixFiles(directory: root)
+        let (plan, source) = files.playbackAttachments(fileExtension: "flac", quality: .flac)
+        let part = plan.makePartialFileURL()
+        XCTAssertNotEqual(part, plan.makePartialFileURL())
+        try FileManager.default.createDirectory(at: part.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([1, 2]).write(to: part)
+        plan.onComplete(part, 3)
+        do {
+            _ = try await source.acquire()
+            XCTFail("Truncated stream must never be analyzed")
+        } catch OnlineTrackCompletion.Failure.incomplete {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: part.path))
     }
 }

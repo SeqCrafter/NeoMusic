@@ -288,17 +288,36 @@ final class SongLibrary {
     @ObservationIgnored private(set) var catalogRevision = 0
     @ObservationIgnored var downloadedFileID: (@MainActor (String) -> String?)?
     @ObservationIgnored var downloadedFavoriteAction: (@MainActor (LibrarySongItem, Bool) -> Bool)?
+    @ObservationIgnored var isManagedDownloadSong: (@MainActor (LibrarySongItem) -> Bool)? {
+        didSet {
+            guard !songs.isEmpty else { return }
+            albumIndex = LocalAlbumIndex(songs: localAlbumSongs(in: songs))
+        }
+    }
 
     func refreshDownloadPresentation() { rebuildCatalog() }
 
-    private func setLocalSongs(_ updated: [LibrarySongItem]) -> Bool {
-        guard songs != updated else { return false }
-        let albumMetadataChanged = !LocalAlbumIndex.hasSameMetadata(songs, updated)
+    private var localAlbumDownloadIDs: Set<String> = []
+
+    private func localAlbumSongs(in items: [LibrarySongItem]) -> [LibrarySongItem] {
+        let isManaged = isManagedDownloadSong
+        return items.filter {
+            $0.onlineAlbumID == nil
+                && (!(isManaged?($0) ?? false) || localAlbumDownloadIDs.contains($0.id))
+                && !LibraryMetadataPlaceholder.isMissing($0.album)
+        }
+    }
+
+    private func setLocalSongs(_ updated: [LibrarySongItem], albumDownloads: Set<String>? = nil) -> Bool {
+        let nextIDs = albumDownloads ?? localAlbumDownloadIDs
+        guard songs != updated || nextIDs != localAlbumDownloadIDs else { return false }
+        let previousLocalAlbumSongs = localAlbumSongs(in: songs)
+        localAlbumDownloadIDs = nextIDs
+        let updatedLocalAlbumSongs = localAlbumSongs(in: updated)
+        let albumMetadataChanged = !LocalAlbumIndex.hasSameMetadata(previousLocalAlbumSongs, updatedLocalAlbumSongs)
         songs = updated
         if albumMetadataChanged {
-            albumIndex = LocalAlbumIndex(songs: updated.filter {
-                $0.onlineAlbumID == nil && !LibraryMetadataPlaceholder.isMissing($0.album)
-            })
+            albumIndex = LocalAlbumIndex(songs: updatedLocalAlbumSongs)
         }
         return true
     }
@@ -319,6 +338,7 @@ final class SongLibrary {
     }
 
     func applyBatch(localMetadata: [String: LibrarySongItem]? = nil,
+                    albumDownloads: Set<String>? = nil,
                     externalSongs externalValues: [LibrarySongItem]? = nil,
                     externalSource: String = "home",
                     forceCatalogRefresh: Bool = false) {
@@ -328,7 +348,7 @@ final class SongLibrary {
             var retainedChanged = forceCatalogRefresh
             if let localMetadata {
                 let updated = songs.map { localMetadata[$0.id] ?? $0 }
-                retainedChanged = setLocalSongs(updated) || retainedChanged
+                retainedChanged = setLocalSongs(updated, albumDownloads: albumDownloads) || retainedChanged
             }
             var externalChanged = false
             if let externalValues, externalSources[externalSource]?.songs != externalValues {

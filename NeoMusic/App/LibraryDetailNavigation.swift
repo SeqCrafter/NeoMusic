@@ -45,7 +45,8 @@ extension FrontAMNavigationStack where Route == LibraryRoute, Preview == Library
             },
             zoomAlignment: { route in
                 switch route {
-                case .album, .playlist, .downloadedAlbum, .downloadedPlaylist: return { $0.libraryArtworkAlignmentRect() }
+                case .album, .playlist, .downloadedAlbum, .downloadedPlaylist, .libraryArtistAlbum:
+                    return { $0.libraryArtworkAlignmentRect() }
                 default: return nil
                 }
             },
@@ -130,6 +131,7 @@ private struct LibraryHostedPageEnvironment: ViewModifier {
     func body(content: Content) -> some View {
         content
             .environment(sourceEnvironment[PlaylistLibrary.self])
+            .environment(\.openAccountPage, sourceEnvironment.openAccountPage)
             .environment(sourceEnvironment[LxSourceStore.self])
             .environment(sourceEnvironment[LxMusicIntegration.self])
             .environment(\.collectionMenuActions, sourceEnvironment.collectionMenuActions)

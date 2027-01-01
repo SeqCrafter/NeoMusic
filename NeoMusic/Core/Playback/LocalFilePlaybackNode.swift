@@ -9,10 +9,11 @@
     private let playerNode = AVAudioPlayerNode()
     private var ownsEffects: Bool
     private(set) var effects: AutoMixEffects?
-    private let sampleRate: Double
+    let sampleRate: Double
     private let totalFrames: AVAudioFramePosition
 
     private var anchoredFrame: AVAudioFramePosition = 0
+    var audibleStart: Double = 0
     private var pausedTime: Double?
     private var finished = false
     private var isPlayingState = false
@@ -20,6 +21,11 @@
     private var needsReschedule = false
     private var scheduleGeneration = 0
     private var lastRenderedFrame: AVAudioFramePosition = 0
+    private var manualStartEngineSample: AVAudioFramePosition?
+    private var playerTimeOffsetFrames: AVAudioFramePosition?
+    private var usesExplicitScheduledStart = false
+    private var ignoreLastRenderTimeAfterPitchReset = false
+    private var observedNodeClock: (nodeSample: AVAudioFramePosition, engineSample: AVAudioFramePosition, rate: Double, generation: UInt64)?
 
     var volume: Float = 1 {
         didSet {
@@ -40,10 +46,100 @@
         return Double(totalFrames) / sampleRate
     }
 
-    var currentTime: Double? {
+    var hasObservedManualRenderClock: Bool {
+        if let observed = observedNodeClock, observed.generation == graph.clockGeneration {
+            return true
+        }
+        return graph.withEngineLock {
+            playerNode.lastRenderTime?.isSampleTimeValid == true
+        }
+    }
+
+    private func snapshotObservedClockLocked() {
+        guard !ignoreLastRenderTimeAfterPitchReset,
+              graph.engine.isInManualRenderingMode,
+              let nodeTime = playerNode.lastRenderTime,
+              nodeTime.isSampleTimeValid else { return }
+        let engineSample = graph.engine.manualRenderingSampleTime
+        let observedRate = nodeTime.sampleRate > 0 ? nodeTime.sampleRate : sampleRate
+        observedNodeClock = (
+            nodeSample: nodeTime.sampleTime,
+            engineSample: engineSample,
+            rate: observedRate,
+            generation: graph.clockGeneration
+        )
+    }
+
+    /// Atomically snapshots `(absoluteFileFrame, engineSampleTime)` in manual rendering mode,
+    /// cancelling Apple `AVAudioPlayerNode`'s non-48kHz immediate-start bus clock offset on first render
+    /// while reporting honest frame advance for explicitly scheduled future starts.
+    private func currentManualRenderPosition(allowStoppedEngine: Bool = false) -> (AVAudioFramePosition, AVAudioFramePosition)? {
+        guard isPlayingState, (allowStoppedEngine || graph.engine.isRunning) else { return nil }
+        return graph.withEngineLock {
+            currentManualRenderPositionLocked(allowStoppedEngine: allowStoppedEngine)
+        }
+    }
+
+    /// Must be called while holding `graph.withEngineLock`.
+    private func currentManualRenderPositionLocked(allowStoppedEngine: Bool = false) -> (AVAudioFramePosition, AVAudioFramePosition)? {
+        guard isPlayingState, (allowStoppedEngine || graph.engine.isRunning) else { return nil }
+        guard let nodeTime = playerNode.lastRenderTime,
+              nodeTime.isSampleTimeValid,
+              let playerTime = playerNode.playerTime(forNodeTime: nodeTime)
+        else { return nil }
+        let engineSample = graph.engine.manualRenderingSampleTime
+        if ignoreLastRenderTimeAfterPitchReset, let startSample = manualStartEngineSample, engineSample <= startSample {
+            return (anchoredFrame, engineSample)
+        }
+        ignoreLastRenderTimeAfterPitchReset = false
+        let observedRate = nodeTime.sampleRate > 0 ? nodeTime.sampleRate : sampleRate
+        observedNodeClock = (
+            nodeSample: nodeTime.sampleTime,
+            engineSample: engineSample,
+            rate: observedRate,
+            generation: graph.clockGeneration
+        )
+        // Do not calibrate or report forward progress while the node has not reached
+        // its scheduled start time (`playerTime.sampleTime < 0` outputs silence).
+        guard playerTime.sampleTime >= 0 else {
+            if !usesExplicitScheduledStart {
+                manualStartEngineSample = engineSample
+            }
+            return (anchoredFrame, engineSample)
+        }
+        let calibratesInitialOffset = !usesExplicitScheduledStart || effects != nil
+        if calibratesInitialOffset, let startEngineSample = manualStartEngineSample {
+            if engineSample <= startEngineSample {
+                return (anchoredFrame, engineSample)
+            }
+            if playerTimeOffsetFrames == nil {
+                let engineRate = max(1, graph.engine.manualRenderingFormat.sampleRate)
+                let rateScale = Double(effects?.playbackRate ?? 1)
+                let elapsedEngine = engineSample - startEngineSample
+                let expectedPlayerFrames = AVAudioFramePosition(
+                    (Double(elapsedEngine) * (sampleRate / engineRate) * rateScale).rounded()
+                )
+                playerTimeOffsetFrames = playerTime.sampleTime - expectedPlayerFrames
+            }
+        }
+        let calibratedPlayerFrames = calibratesInitialOffset
+            ? (playerTime.sampleTime - (playerTimeOffsetFrames ?? 0))
+            : playerTime.sampleTime
+        guard calibratedPlayerFrames >= 0 else { return (anchoredFrame, engineSample) }
+        let clampedAdvance = min(totalFrames - anchoredFrame, calibratedPlayerFrames)
+        return (anchoredFrame + clampedAdvance, engineSample)
+    }
+
+    var engineTime: Double? {
         guard sampleRate > 0 else { return nil }
         if finished { return duration }
         if let pausedTime { return pausedTime }
+        if graph.engine.isInManualRenderingMode {
+            if let (absoluteFrame, _) = currentManualRenderPosition() {
+                lastRenderedFrame = absoluteFrame
+            }
+            return Double(lastRenderedFrame) / sampleRate
+        }
         if isPlayingState, graph.engine.isRunning,
            let nodeTime = playerNode.lastRenderTime,
            nodeTime.isSampleTimeValid,
@@ -51,9 +147,27 @@
            playerTime.sampleTime >= 0
         {
             lastRenderedFrame = anchoredFrame + min(totalFrames - anchoredFrame, playerTime.sampleTime)
-            return Double(lastRenderedFrame) / sampleRate
         }
         return Double(lastRenderedFrame) / sampleRate
+    }
+
+    var currentTime: Double? {
+        guard sampleRate > 0 else { return nil }
+        if finished { return duration }
+        if let pausedTime { return pausedTime }
+        if graph.engine.isInManualRenderingMode {
+            guard isPlayingState else { return engineTime }
+            let (raw, lead): (Double, Double) = graph.withEngineLock {
+                if let (absoluteFrame, _) = currentManualRenderPositionLocked() {
+                    lastRenderedFrame = absoluteFrame
+                }
+                return (Double(lastRenderedFrame) / sampleRate, graph.bufferedLeadSeconds)
+            }
+            return max(audibleStart, raw - lead)
+        }
+        guard let raw = engineTime else { return nil }
+        guard isPlayingState else { return raw }
+        return max(audibleStart, raw - graph.bufferedLeadSeconds)
     }
 
     init(file: AVAudioFile, graph: SharedAudioGraph, volume: Float, initialPosition: Double,
@@ -85,7 +199,7 @@
             AVAudioFramePosition((Self.clampedSeconds($0, duration: Double(totalFrames) / sampleRate) * sampleRate).rounded())
         }
         pausedTime = nil
-        if finished || (totalFrames > 0 && (lastRenderedFrame >= totalFrames || (resumeFrame ?? 0) >= totalFrames)) {
+        if finished || (totalFrames > 0 && (resumeFrame ?? lastRenderedFrame) >= totalFrames) {
             scheduleFrom(frame: 0, startPlaying: true, atHostTime: hostTime)
             return
         }
@@ -98,25 +212,48 @@
     }
 
     func exactEndHostTime() -> UInt64? {
-        guard isPlayingState, sampleRate > 0,
-              let nodeTime = playerNode.lastRenderTime,
+        guard isPlayingState, sampleRate > 0 else { return nil }
+        if graph.engine.isInManualRenderingMode {
+            guard let (playedFrames, engineSample) = currentManualRenderPosition(),
+                  let anchorHostTime = graph.hostTime(forEngineSampleTime: engineSample)
+            else { return nil }
+            let remainingFrames = max(0, totalFrames - playedFrames)
+            let remainingSeconds = Double(remainingFrames) / sampleRate
+            return anchorHostTime + AVAudioTime.hostTime(forSeconds: remainingSeconds)
+        }
+        guard let nodeTime = playerNode.lastRenderTime,
               nodeTime.isSampleTimeValid,
-              nodeTime.isHostTimeValid,
               let playerTime = playerNode.playerTime(forNodeTime: nodeTime),
               playerTime.sampleTime >= 0
         else { return nil }
+        let anchorHostTime: UInt64?
+        if nodeTime.isHostTimeValid {
+            anchorHostTime = nodeTime.hostTime
+        } else {
+            anchorHostTime = graph.hostTime(forNodeSampleTime: nodeTime.sampleTime, sampleRate: nodeTime.sampleRate)
+        }
+        guard let anchorHostTime else { return nil }
         let playedFrames = anchoredFrame + playerTime.sampleTime
         let remainingFrames = max(0, totalFrames - playedFrames)
         let remainingSeconds = Double(remainingFrames) / sampleRate
-        return nodeTime.hostTime + AVAudioTime.hostTime(forSeconds: remainingSeconds)
+        return anchorHostTime + AVAudioTime.hostTime(forSeconds: remainingSeconds)
     }
 
-    func pause() {
+    func pause(at position: Double? = nil) {
         wantsPlayback = false
-        let current = currentTime
-        playerNode.pause()
+        let current = position ?? currentTime
+        graph.withEngineLock {
+            snapshotObservedClockLocked()
+            playerNode.pause()
+        }
         isPlayingState = false
-        if let current { pausedTime = current }
+        manualStartEngineSample = nil
+        playerTimeOffsetFrames = nil
+        usesExplicitScheduledStart = false
+        if let current {
+            pausedTime = current
+            needsReschedule = true
+        }
     }
 
     func seek(to seconds: Double) {
@@ -132,8 +269,18 @@
             effects = graph.currentEffects(for: playerNode)
             if effects == nil { playerNode.volume = volume }
         }
-        let frame = AVAudioFramePosition(((currentTime ?? 0) * sampleRate).rounded())
-        scheduleFrom(frame: frame, startPlaying: wantsPlayback)
+        // Preserve the unplayed queue continuity in manual rendering mode:
+        // read the final rendered frame even if CoreAudio already stopped the engine before
+        // posting AVAudioEngineConfigurationChange, so we avoid rewinding to a 250ms-stale cache.
+        if graph.engine.isInManualRenderingMode,
+           let (absoluteFrame, _) = currentManualRenderPosition(allowStoppedEngine: true) {
+            lastRenderedFrame = absoluteFrame
+        }
+        observedNodeClock = nil
+        let preservedAudibleStart: Double? = (wantsPlayback && pausedTime == nil) ? audibleStart : nil
+        let position = engineTime ?? 0
+        let frame = AVAudioFramePosition((position * sampleRate).rounded())
+        scheduleFrom(frame: frame, startPlaying: wantsPlayback, preservingAudibleStart: preservedAudibleStart)
     }
 
     var needsAutoMixAttachment: Bool { effects == nil && ownsEffects }
@@ -141,7 +288,9 @@
     func suspendForGraphReconfiguration() {
         let position = currentTime ?? 0
         if isPlayingState {
-            playerNode.pause()
+            graph.withEngineLock {
+                playerNode.pause()
+            }
             isPlayingState = false
         }
         needsReschedule = true
@@ -150,6 +299,7 @@
 
     func attachAutoMixWhileStopped() {
         guard effects == nil, ownsEffects, graph.autoMixEnabled else { return }
+        observedNodeClock = nil
         do {
             let attached = try graph.hotAttachAutoMix(playerNode, format: file.processingFormat, volume: volume)
             effects = attached
@@ -172,13 +322,14 @@
         suspendForGraphReconfiguration()
         graph.stopForReconfiguration()
         attachAutoMixWhileStopped()
-        graph.engine.prepare()
+        graph.withEngineLock { graph.engine.prepare() }
         resumeAfterGraphReconfiguration()
     }
 
     func takeOverAutoMixEffects(replacing source: AVAudioSourceNode) -> Bool {
         guard !ownsEffects, let effects,
               graph.promoteAutoMixAlternative(playerNode, replacing: source, effects: effects) else { return false }
+        observedNodeClock = nil
         ownsEffects = true
         return true
     }
@@ -187,20 +338,47 @@
         scheduleGeneration &+= 1
         wantsPlayback = false
         isPlayingState = false
+        manualStartEngineSample = nil
+        playerTimeOffsetFrames = nil
+        usesExplicitScheduledStart = false
+        observedNodeClock = nil
         if ownsEffects { effects?.silence() }
-        playerNode.stop()
+        graph.withEngineLock {
+            playerNode.stop()
+        }
         graph.detach(playerNode)
         if ownsEffects { graph.releaseAutoMix(playerNode) }
         effects = nil
     }
 
-    private func scheduleFrom(frame: AVAudioFramePosition, startPlaying: Bool, atHostTime hostTime: UInt64? = nil) {
+    private func scheduleFrom(
+        frame: AVAudioFramePosition,
+        startPlaying: Bool,
+        atHostTime hostTime: UInt64? = nil,
+        preservingAudibleStart: Double? = nil
+    ) {
         scheduleGeneration &+= 1
         let generation = scheduleGeneration
         // The initial schedule has no previous segments to flush.
-        if generation != 1 { playerNode.stop() }
+        // Snapshot the bus clock before `playerNode.stop()` clears `lastRenderTime`.
+        if generation != 1 {
+            graph.withEngineLock {
+                snapshotObservedClockLocked()
+                playerNode.stop()
+                if let effects {
+                    effects.resetPitchClock()
+                    observedNodeClock = nil
+                    ignoreLastRenderTimeAfterPitchReset = true
+                }
+            }
+            isPlayingState = false
+        }
         anchoredFrame = min(max(0, frame), totalFrames)
+        audibleStart = preservingAudibleStart ?? (Double(anchoredFrame) / sampleRate)
         lastRenderedFrame = anchoredFrame
+        manualStartEngineSample = nil
+        playerTimeOffsetFrames = nil
+        usesExplicitScheduledStart = false
         finished = false
         needsReschedule = false
 
@@ -216,15 +394,20 @@
             return
         }
 
-        Self.forEachSegment(from: anchoredFrame, to: totalFrames) { start, count, isLast in
-            playerNode.scheduleSegment(
-                file,
-                startingFrame: start,
-                frameCount: count,
-                at: nil,
-                completionCallbackType: .dataPlayedBack,
-                completionHandler: isLast ? Self.makeCompletionHandler(node: self, generation: generation) : nil
-            )
+        let callbackType: AVAudioPlayerNodeCompletionCallbackType = graph.engine.isInManualRenderingMode
+            ? .dataRendered
+            : .dataPlayedBack
+        graph.withEngineLock {
+            Self.forEachSegment(from: anchoredFrame, to: totalFrames) { start, count, isLast in
+                playerNode.scheduleSegment(
+                    file,
+                    startingFrame: start,
+                    frameCount: count,
+                    at: nil,
+                    completionCallbackType: callbackType,
+                    completionHandler: isLast ? Self.makeCompletionHandler(node: self, generation: generation) : nil
+                )
+            }
         }
 
         if startPlaying {
@@ -248,9 +431,29 @@
 
     private func startEngineAndNodeIfNeeded(atHostTime hostTime: UInt64? = nil) {
         do {
-            try graph.startIfNeeded()
-            try playerNode.playAudio(at: hostTime.map { AVAudioTime(hostTime: $0) })
+            let started = try graph.ensureEngineRunning()
+            let wasPlaying = isPlayingState
+            try graph.withEngineLock {
+                if !wasPlaying, let effects {
+                    effects.resetPitchClock()
+                    ignoreLastRenderTimeAfterPitchReset = true
+                    observedNodeClock = nil
+                }
+                snapshotObservedClockLocked()
+                let (startTime, startEngineSample, isExplicitFutureStart) = resolveStartTime(forHostTime: hostTime)
+                if #available(iOS 27.0, *) {
+                    try playerNode.playAudio(at: startTime)
+                } else {
+                    playerNode.play(at: startTime)
+                }
+                if (!wasPlaying || manualStartEngineSample == nil), let startEngineSample {
+                    manualStartEngineSample = startEngineSample
+                    playerTimeOffsetFrames = nil
+                    usesExplicitScheduledStart = isExplicitFutureStart
+                }
+            }
             isPlayingState = true
+            try graph.startOutputIfNeeded(didStartEngine: started)
         } catch {
             let position = currentTime
             isPlayingState = false
@@ -260,14 +463,95 @@
         }
     }
 
+    private func predictedNodeSampleTime(
+        forEngineSampleTime targetEngineSample: AVAudioFramePosition,
+        currentEngineSample: AVAudioFramePosition,
+        engineRate: Double,
+        isFutureSchedule: Bool
+    ) -> AVAudioFramePosition {
+        guard sampleRate.isFinite, sampleRate > 0 else { return targetEngineSample }
+        let rateScale = Double(effects?.playbackRate ?? 1)
+        let sliceEngineFrames: AVAudioFramePosition = isFutureSchedule
+            ? AVAudioFramePosition(SharedAudioGraph.manualRenderSliceFrames)
+            : 0
+        let generation = graph.clockGeneration
+        if !ignoreLastRenderTimeAfterPitchReset, let nodeTime = playerNode.lastRenderTime, nodeTime.isSampleTimeValid {
+            let nodeRate = nodeTime.sampleRate > 0 ? nodeTime.sampleRate : sampleRate
+            // `lastRenderTime.sampleTime` is the start of the most recent 512-frame render slice,
+            // while `currentEngineSample` is the end of that slice; compensate by +1 slice for future starts.
+            let deltaEngine = (targetEngineSample - currentEngineSample) + sliceEngineFrames
+            let deltaNode = AVAudioFramePosition((Double(deltaEngine) * (nodeRate / engineRate) * rateScale).rounded())
+            return nodeTime.sampleTime + deltaNode
+        }
+        if let observed = observedNodeClock, observed.generation == generation {
+            let deltaEngine = (targetEngineSample - observed.engineSample) + sliceEngineFrames
+            let deltaNode = AVAudioFramePosition((Double(deltaEngine) * (observed.rate / engineRate) * rateScale).rounded())
+            return observed.nodeSample + deltaNode
+        }
+        if abs(sampleRate - engineRate) < 1 && abs(rateScale - 1) < 0.0001 {
+            return targetEngineSample
+        }
+        // Without an observed `lastRenderTime`, a newly attached non-48kHz mixer input bus may
+        // start its clock at `currentEngineSample * (sampleRate / engineRate)` (e.g., 44.1kHz
+        // alongside an active 44.1kHz track) or at `currentEngineSample` (fresh >48kHz Hi-Res bus).
+        // Anchoring to `min(currentEngineSample, scaledCurrent)` prevents scheduling tens of
+        // seconds into the future and producing prolonged silence.
+        let scaledCurrent = AVAudioFramePosition((Double(currentEngineSample) * (sampleRate / engineRate)).rounded())
+        let baseNodeSample = effects != nil
+            ? currentEngineSample
+            : min(currentEngineSample, scaledCurrent)
+        let deltaEngine = targetEngineSample - currentEngineSample
+        let deltaNode = AVAudioFramePosition((Double(deltaEngine) * (sampleRate / engineRate) * rateScale).rounded())
+        return baseNodeSample + deltaNode
+    }
+
+    private func resolveStartTime(forHostTime hostTime: UInt64?) -> (AVAudioTime?, AVAudioFramePosition?, Bool) {
+        guard graph.engine.isInManualRenderingMode else {
+            return (hostTime.map { AVAudioTime(hostTime: $0) }, nil, false)
+        }
+        let engineRate = max(1, graph.engine.manualRenderingFormat.sampleRate)
+        let currentEngineSample = graph.engine.manualRenderingSampleTime
+
+        if let hostTime,
+           let targetEngineSample = graph.engineSampleTime(forHostTime: hostTime),
+           targetEngineSample > currentEngineSample {
+            let predictedSample = predictedNodeSampleTime(
+                forEngineSampleTime: targetEngineSample,
+                currentEngineSample: currentEngineSample,
+                engineRate: engineRate,
+                isFutureSchedule: true
+            )
+            return (AVAudioTime(sampleTime: predictedSample, atRate: sampleRate), targetEngineSample, true)
+        }
+
+        // Immediate start on an offline 48kHz engine:
+        // When file sampleRate > engineRate (e.g., 88.2k/96k/192k Hi-Res), `play(at: nil)` computes
+        // `startSampleTime = currentEngineSample * (sampleRate / engineRate)` which exceeds the new
+        // bus sample clock (`currentEngineSample`), causing prolonged silence. Anchoring at this
+        // node's own bus clock guarantees slice-1 audio output while `currentManualRenderPosition()`
+        // cancels any bus sample-clock bias for all sample rates.
+        if sampleRate > engineRate || (effects != nil && abs(sampleRate - engineRate) >= 1) {
+            let predicted = predictedNodeSampleTime(
+                forEngineSampleTime: currentEngineSample,
+                currentEngineSample: currentEngineSample,
+                engineRate: engineRate,
+                isFutureSchedule: false
+            )
+            return (AVAudioTime(sampleTime: predicted, atRate: sampleRate), currentEngineSample, false)
+        }
+        return (nil, currentEngineSample, false)
+    }
+
     private func handleSegmentCompleted(generation: Int) {
         guard generation == scheduleGeneration else { return }
+        // With .dataRendered in manual rendering mode, stopping the engine (e.g. configuration
+        // change) can deliver completion for the active generation; do not mark the track finished.
         let wasActivelyPlaying = isPlayingState && graph.engine.isRunning
+        guard wasActivelyPlaying else { return }
         isPlayingState = false
         finished = true
         lastRenderedFrame = totalFrames
         pausedTime = duration
-        guard wasActivelyPlaying else { return }
         wantsPlayback = false
         onEnded?()
     }

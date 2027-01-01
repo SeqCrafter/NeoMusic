@@ -64,6 +64,7 @@ final class PlaylistLibrary {
     @ObservationIgnored var loadMoreOnlinePlaylist: (@MainActor (String) async -> Void)?
     @ObservationIgnored var completeOnlinePlaylist: (@MainActor (String) async -> Bool)?
     @ObservationIgnored var unsubscribeOnlinePlaylist: (@MainActor (String) -> Void)?
+    @ObservationIgnored var onPlaylistSongsAdded: (([LibrarySongItem]) -> Void)?
     @ObservationIgnored var onLocalTracksRemoved: ((String, Set<String>) -> Void)?
     @ObservationIgnored var removeDownloadedPlaylist: (@MainActor (Int64) -> Void)?
     var receivedPlaylistDetails: Set<String> = []
@@ -254,7 +255,7 @@ final class PlaylistLibrary {
                         } else { artwork = item.isSystem ? .favorites : .playlist }
                         return LibraryPlaylistItem(id: item.id, title: item.title, artwork: artwork,
                             description: item.description, showsOnProfile: item.showsOnProfile,
-                            isFavorite: item.isFavorite, isPinned: item.isPinned, isSystem: item.isSystem,
+                            isPinned: item.isPinned, isSystem: item.isSystem,
                             addedOrder: item.addedOrder, lastPlayedOrder: item.lastPlayedOrder, updatedOrder: item.updatedOrder, addedAt: item.addedAt, lastPlayedAt: item.lastPlayedAt, updatedAt: item.updatedAt)
                     }
                     var folderIDs = Set<String>()
@@ -299,6 +300,7 @@ final class PlaylistLibrary {
                             return matched ?? savedOnlineSongs[id]?.song ?? song
                         })
                     }, uniquingKeysWith: { first, _ in first })
+                    onPlaylistSongsAdded?(contents.values.flatMap { $0 })
                     playlists.append(contentsOf: onlineItems)
                     for (id, songs) in onlineContents { contents[id] = songs }
                     for item in onlineItems {
@@ -438,7 +440,7 @@ final class PlaylistLibrary {
                 if let data { nextArtwork[item.id] = (image, data) }
             } else { data = nil }
             return SavedPlaylist(id: item.id, title: item.title, description: item.description,
-                showsOnProfile: item.showsOnProfile, isFavorite: item.isFavorite, isPinned: item.isPinned,
+                showsOnProfile: item.showsOnProfile, isFavorite: false, isPinned: item.isPinned,
                 isSystem: item.isSystem, addedOrder: item.addedOrder, lastPlayedOrder: item.lastPlayedOrder,
                 updatedOrder: item.updatedOrder, artworkData: data, addedAt: item.addedAt, lastPlayedAt: item.lastPlayedAt, updatedAt: item.updatedAt, songs: contents[item.id, default: []].map(\.id))
         }
@@ -611,6 +613,7 @@ final class PlaylistLibrary {
         let added = current.count - contents[id, default: []].count
         guard added > 0 else { return 0 }
         contents[id] = current
+        onPlaylistSongsAdded?(Array(current.suffix(added)))
         markUpdated(id)
         persist()
         return added
@@ -738,6 +741,7 @@ final class PlaylistLibrary {
             return true
         }
         contents[id] = acceptedSongs
+        onPlaylistSongsAdded?(acceptedSongs.filter { !previousIDs.contains($0.id) })
         let removed = previousIDs.subtracting(acceptedSongs.map(\.id))
         if !removed.isEmpty { onLocalTracksRemoved?(id, removed) }
         let now = Date()
@@ -763,7 +767,6 @@ final class PlaylistLibrary {
         guard let preference = downloadedPreferences[item.id] else { return item }
         var result = item
         result.isPinned = preference.isPinned
-        result.isFavorite = preference.isFavorite
         return result
     }
 
@@ -778,7 +781,7 @@ final class PlaylistLibrary {
               let snapshotIndex = downloadedSnapshotItems.firstIndex(where: { $0.id == id }) else { return false }
         guard localPlaylistReadError == nil else { return true }
         var preference = downloadedPreferences[id] ?? DownloadedPreference(
-            isFavorite: downloadedSnapshotItems[snapshotIndex].isFavorite,
+            isFavorite: false,
             isPinned: downloadedSnapshotItems[snapshotIndex].isPinned,
             folder: placement[id]
         )
@@ -791,14 +794,6 @@ final class PlaylistLibrary {
         }
         persist()
         return true
-    }
-
-    func toggleFavorite(_ id: String) {
-        if toggleDownloadedPreference(\.isFavorite, for: id) { return }
-        guard let index = indexOfPlaylist(id), !playlists[index].isSystem,
-              canChangePreferences(for: playlists[index]) else { return }
-        playlists[index].isFavorite.toggle()
-        persist()
     }
 
     func togglePin(_ id: String) {
